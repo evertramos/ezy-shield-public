@@ -1,0 +1,28 @@
+# EzyShield main configuration — example/template
+# Secrets must never appear here. Use env: references or systemd LoadCredential=.
+# See docs/schemas/config/ for the full JSON schema (populated by issue #3).
+
+# Directory for runtime state (SQLite, socket)
+data_dir: /var/lib/ezyshield
+
+# Control socket path (unix); CLI commands connect here
+socket_path: /run/ezyshield/ezyshield.sock
+
+# Structured logging
+log:
+  level: info   # debug | info | warn | error
+
+# Log collectors — add sources after running 'ezyshield init && ezyshield scan'
+collectors: []
+
+# Example (uncomment after nftables enforcer is set up — issue #9):
+# enforce:
+#   nftables:
+#     table: inet ezyshield
+#     set:   blocked
+
+# AI analysis (issue #12) — disabled by default
+# ai:
+#   provider: anthropic
+#   ambiguous_band: [30, 75]
+#   token_budget_daily: 500000
