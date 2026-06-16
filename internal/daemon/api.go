@@ -38,6 +38,9 @@ type StatusData struct {
 	ActiveBans int `json:"active_bans"`
 	// Version is the daemon binary version string.
 	Version string `json:"version"`
+	// AISpendToday is the estimated USD cost of AI provider calls today.
+	// Zero when the AI provider is not configured.
+	AISpendToday float64 `json:"ai_spend_today_usd,omitempty"`
 }
 
 // BanEntry is one element in the array returned by the "list" verb.

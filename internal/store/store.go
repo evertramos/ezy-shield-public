@@ -346,6 +346,39 @@ func (s *DB) Audit(ctx context.Context, a sdk.Action) error {
 	return nil
 }
 
+// RecordUsage inserts a row into ai_usage for a single AI provider call.
+// cost_usd is derived by the caller from token counts and provider pricing.
+func (s *DB) RecordUsage(ctx context.Context, provider string, usage sdk.Usage) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO ai_usage (called_at, provider, input_tokens, output_tokens, cost_usd)
+		VALUES (?, ?, ?, ?, ?)
+	`, nowRFC3339(), provider, usage.InputTokens, usage.OutputTokens, usage.CostUSD)
+	if err != nil {
+		return fmt.Errorf("store: RecordUsage: %w", err)
+	}
+	return nil
+}
+
+// TodayUsage returns the sum of input_tokens, output_tokens, and cost_usd
+// recorded in ai_usage for provider since UTC midnight today.
+func (s *DB) TodayUsage(ctx context.Context, provider string) (sdk.Usage, error) {
+	today := time.Now().UTC().Format("2006-01-02")
+	var u sdk.Usage
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cost_usd), 0)
+		FROM ai_usage
+		WHERE provider = ?
+		  AND called_at >= ?
+	`, provider, today).Scan(&u.InputTokens, &u.OutputTokens, &u.CostUSD)
+	if err != nil {
+		return sdk.Usage{}, fmt.Errorf("store: TodayUsage: %w", err)
+	}
+	return u, nil
+}
+
 func nowRFC3339() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }

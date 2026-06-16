@@ -298,6 +298,59 @@ func TestConcurrentReads(t *testing.T) {
 	}
 }
 
+// TestRecordUsage_and_TodayUsage covers the AI token budget accounting path.
+func TestRecordUsage_and_TodayUsage(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	// Initially zero.
+	u, err := db.TodayUsage(ctx, "anthropic")
+	if err != nil {
+		t.Fatalf("TodayUsage initial: %v", err)
+	}
+	if u.InputTokens != 0 || u.OutputTokens != 0 || u.CostUSD != 0 {
+		t.Errorf("want zero usage initially, got %+v", u)
+	}
+
+	if err := db.RecordUsage(ctx, "anthropic", sdk.Usage{
+		InputTokens:  200,
+		OutputTokens: 50,
+		CostUSD:      0.00026,
+	}); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if err := db.RecordUsage(ctx, "anthropic", sdk.Usage{
+		InputTokens:  100,
+		OutputTokens: 25,
+		CostUSD:      0.00018,
+	}); err != nil {
+		t.Fatalf("RecordUsage second: %v", err)
+	}
+
+	u, err = db.TodayUsage(ctx, "anthropic")
+	if err != nil {
+		t.Fatalf("TodayUsage: %v", err)
+	}
+	if u.InputTokens != 300 {
+		t.Errorf("want InputTokens=300, got %d", u.InputTokens)
+	}
+	if u.OutputTokens != 75 {
+		t.Errorf("want OutputTokens=75, got %d", u.OutputTokens)
+	}
+
+	// A different provider must not be included in the sum.
+	if err := db.RecordUsage(ctx, "ollama", sdk.Usage{InputTokens: 9999}); err != nil {
+		t.Fatalf("RecordUsage ollama: %v", err)
+	}
+	u, err = db.TodayUsage(ctx, "anthropic")
+	if err != nil {
+		t.Fatalf("TodayUsage after ollama: %v", err)
+	}
+	if u.InputTokens != 300 {
+		t.Errorf("ollama usage leaked into anthropic total: want 300, got %d", u.InputTokens)
+	}
+}
+
 // TestMultipleIPs verifies independent strike counts per IP.
 func TestMultipleIPs(t *testing.T) {
 	ctx := context.Background()
