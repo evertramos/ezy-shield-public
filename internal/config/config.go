@@ -18,6 +18,46 @@ type Config struct {
 	Collectors []CollectorCfg `yaml:"collectors"`
 	Enforce    *EnforceCfg    `yaml:"enforce"`
 	AI         *AICfg         `yaml:"ai"`
+	Notify     *NotifyCfg     `yaml:"notify"`
+}
+
+// NotifyCfg configures notification channels.
+// All credential fields use SecretRef; inline secrets are rejected at load time.
+type NotifyCfg struct {
+	// RateLimitPerMinute is the maximum number of notifications per channel per minute.
+	// Defaults to 5 when omitted or zero.
+	RateLimitPerMinute int `yaml:"rate_limit_per_minute"`
+	// DedupWindowSec suppresses repeat notifications for the same IP+reason
+	// within this window. Defaults to 600 seconds (10 minutes) when omitted or zero.
+	DedupWindowSec int          `yaml:"dedup_window_sec"`
+	Telegram       *TelegramCfg `yaml:"telegram"`
+	Email          *EmailCfg    `yaml:"email"`
+}
+
+// TelegramCfg configures the Telegram Bot notification channel.
+// BotToken must be an "env:VARNAME" reference; inline values are rejected.
+type TelegramCfg struct {
+	BotToken SecretRef `yaml:"bot_token"`
+	ChatIDs  []string  `yaml:"chat_ids"`
+	// Severity lists which severity levels to forward ("info", "warn", "critical").
+	// Empty means all severities.
+	Severity []string `yaml:"severity"`
+}
+
+// EmailCfg configures the SMTP email notification channel.
+// Password must be an "env:VARNAME" reference; inline values are rejected.
+type EmailCfg struct {
+	From     string    `yaml:"from"`
+	To       []string  `yaml:"to"`
+	Host     string    `yaml:"host"`
+	Port     int       `yaml:"port"`
+	Username string    `yaml:"username"`
+	Password SecretRef `yaml:"password"`
+	// TLS controls the connection mode: "starttls" (default, port 587),
+	// "tls" (implicit TLS, port 465), or "none" (plaintext, not recommended).
+	TLS string `yaml:"tls"`
+	// Severity lists which severity levels to forward. Empty means all severities.
+	Severity []string `yaml:"severity"`
 }
 
 // LogConfig holds structured-logging settings.
@@ -95,6 +135,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("enforce.nftables: %w", err)
 		}
 	}
+	if c.Notify != nil {
+		if err := validateNotify(c.Notify); err != nil {
+			return fmt.Errorf("notify: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -122,6 +167,56 @@ func validateNFTables(n NFTablesCfg) error {
 	}
 	if n.Set == "" {
 		return fmt.Errorf("'set' is required")
+	}
+	return nil
+}
+
+var validSeverities = map[string]bool{
+	"info": true, "warn": true, "critical": true,
+}
+
+var validTLSModes = map[string]bool{
+	"starttls": true, "tls": true, "none": true,
+}
+
+func validateNotify(n *NotifyCfg) error {
+	if n.RateLimitPerMinute < 0 {
+		return fmt.Errorf("rate_limit_per_minute must be ≥ 0")
+	}
+	if n.DedupWindowSec < 0 {
+		return fmt.Errorf("dedup_window_sec must be ≥ 0")
+	}
+	if t := n.Telegram; t != nil {
+		if len(t.ChatIDs) == 0 {
+			return fmt.Errorf("telegram: at least one chat_id is required")
+		}
+		for i, s := range t.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("telegram.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if e := n.Email; e != nil {
+		if e.From == "" {
+			return fmt.Errorf("email: 'from' is required")
+		}
+		if len(e.To) == 0 {
+			return fmt.Errorf("email: at least one 'to' address is required")
+		}
+		if e.Host == "" {
+			return fmt.Errorf("email: 'host' is required")
+		}
+		if e.Port <= 0 || e.Port > 65535 {
+			return fmt.Errorf("email: 'port' must be in [1, 65535], got %d", e.Port)
+		}
+		if e.TLS != "" && !validTLSModes[e.TLS] {
+			return fmt.Errorf("email: tls %q is not one of starttls|tls|none", e.TLS)
+		}
+		for i, s := range e.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("email.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
 	}
 	return nil
 }

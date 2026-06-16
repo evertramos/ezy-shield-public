@@ -27,6 +27,7 @@ Commands read as:  ezyshield <verb>   (equivalent to: ezy shield <verb>)`,
 		newStatusCmd(),
 		newDoctorCmd(),
 		newCompletionCmd(root),
+		newTestNotifyCmd(),
 	)
 
 	return root
