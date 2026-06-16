@@ -1,0 +1,481 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/evertramos/ezy-shield/internal/aggregate"
+	"github.com/evertramos/ezy-shield/internal/config"
+	"github.com/evertramos/ezy-shield/internal/decision"
+	"github.com/evertramos/ezy-shield/internal/notify"
+	"github.com/evertramos/ezy-shield/internal/rules"
+	"github.com/evertramos/ezy-shield/pkg/sdk"
+)
+
+const (
+	// DefaultSocketPath is where the control socket is created.
+	DefaultSocketPath = "/run/ezyshield/ezyshield.sock"
+	// DefaultMaxIPs is the default LRU cap for the per-IP aggregator.
+	DefaultMaxIPs = 10_000
+	// drainTimeout is how long SIGTERM waits for in-flight events to clear.
+	drainTimeout = 30 * time.Second
+	// flushInterval is how often stale aggregator buckets are evicted.
+	flushInterval = 10 * time.Minute
+	// rawLinesBuf is the size of the inter-stage channel between collectors and
+	// the pipeline, providing back-pressure without blocking individual collectors.
+	rawLinesBuf = 4096
+)
+
+// daemonStore is the persistence interface required by the daemon.
+// *store.DB satisfies this interface.
+type daemonStore interface {
+	decision.Store
+	ActiveBans(ctx context.Context) ([]sdk.Action, error)
+	ExpireBans(ctx context.Context, now time.Time) (int, error)
+	Unban(ctx context.Context, ip netip.Addr) error
+}
+
+// Config carries all pre-built components the daemon wires together.
+// All fields except Policy and Store are optional (nil = feature disabled).
+type Config struct {
+	Cfg        *config.Config
+	Policy     *config.Policy
+	Store      daemonStore
+	Parsers    []sdk.Parser
+	Collectors []sdk.Collector
+	Enforcer   sdk.Enforcer       // nil = no local enforcement
+	Notifier   *notify.Dispatcher // nil = no notifications
+	SocketPath string             // defaults to DefaultSocketPath
+	Version    string
+	MaxIPs     int // LRU cap; 0 = DefaultMaxIPs
+}
+
+// Daemon wires collectors → parsers → aggregator → rules → decision →
+// enforcer + notifier.  It also serves the unix-socket control API.
+type Daemon struct {
+	cfg    *config.Config
+	policy *config.Policy
+	store  daemonStore
+
+	agg     *aggregate.Aggregator
+	ruleEng *rules.Engine
+	decEng  *decision.Engine
+
+	parsers    []sdk.Parser
+	collectors []sdk.Collector
+	enforcer   sdk.Enforcer
+	notifier   *notify.Dispatcher
+
+	socketPath string
+	startTime  time.Time
+	version    string
+
+	mu               sync.RWMutex
+	runtimeAllowlist []netip.Prefix // dynamically added by the 'allow' socket command
+
+	// actionsSink, when non-nil, receives every Action the pipeline produces.
+	// Used in tests to observe pipeline output without a running enforcer.
+	actionsSink chan<- sdk.Action
+}
+
+// New constructs a Daemon from a Config, building the rule engine and decision
+// engine internally.  Store and Policy must be non-nil.
+func New(dcfg Config) (*Daemon, error) {
+	if dcfg.Policy == nil {
+		return nil, fmt.Errorf("daemon: Policy must not be nil")
+	}
+	if dcfg.Store == nil {
+		return nil, fmt.Errorf("daemon: Store must not be nil")
+	}
+
+	ruleEng, err := rules.New("")
+	if err != nil {
+		return nil, fmt.Errorf("daemon: rule engine: %w", err)
+	}
+
+	windows := ruleEng.Windows()
+	if len(windows) == 0 {
+		windows = []time.Duration{time.Minute, 10 * time.Minute}
+	}
+
+	maxIPs := dcfg.MaxIPs
+	if maxIPs <= 0 {
+		maxIPs = DefaultMaxIPs
+	}
+
+	agg := aggregate.New(windows, 0).WithMaxIPs(maxIPs)
+
+	decEng, err := decision.New(dcfg.Policy, dcfg.Store)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: decision engine: %w", err)
+	}
+
+	socketPath := dcfg.SocketPath
+	if socketPath == "" {
+		socketPath = DefaultSocketPath
+	}
+
+	return &Daemon{
+		cfg:        dcfg.Cfg,
+		policy:     dcfg.Policy,
+		store:      dcfg.Store,
+		agg:        agg,
+		ruleEng:    ruleEng,
+		decEng:     decEng,
+		parsers:    dcfg.Parsers,
+		collectors: dcfg.Collectors,
+		enforcer:   dcfg.Enforcer,
+		notifier:   dcfg.Notifier,
+		socketPath: socketPath,
+		version:    dcfg.Version,
+		startTime:  time.Now(),
+	}, nil
+}
+
+// SetActionsSink sets a channel that receives every pipeline Action.
+// Intended for tests only.  Must be called before Run.
+func (d *Daemon) SetActionsSink(ch chan<- sdk.Action) { d.actionsSink = ch }
+
+// AddCollector appends a collector to the daemon's list.
+// Must be called before Run.
+func (d *Daemon) AddCollector(c sdk.Collector) { d.collectors = append(d.collectors, c) }
+
+// Run starts the daemon.  It blocks until the context is cancelled or a signal
+// is received:
+//   - SIGTERM: graceful — stops collectors, drains in-flight events (≤30 s), then exits.
+//   - SIGINT:  immediate — cancels everything and returns.
+//
+// Returns nil on clean shutdown.
+func (d *Daemon) Run(parentCtx context.Context) error {
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	slog.InfoContext(ctx, "daemon: starting",
+		"version", d.version,
+		"armed", d.policy.Armed,
+		"socket", d.socketPath,
+	)
+
+	// Sync enforcer at startup so active bans in the store are re-applied.
+	if err := d.syncEnforcer(ctx); err != nil {
+		slog.WarnContext(ctx, "daemon: startup enforcer sync failed", "err", err)
+	}
+
+	rawLines := make(chan sdk.RawLine, rawLinesBuf)
+
+	// collCtx controls collectors only; cancelled on SIGTERM to start draining.
+	collCtx, cancelColls := context.WithCancel(ctx)
+	defer cancelColls()
+
+	var collWg sync.WaitGroup
+	for _, col := range d.collectors {
+		collWg.Add(1)
+		go func(c sdk.Collector) {
+			defer collWg.Done()
+			d.runCollector(collCtx, c, rawLines)
+		}(col)
+	}
+
+	// Close the rawLines channel once all collectors exit so the pipeline drains.
+	collsDone := make(chan struct{})
+	go func() {
+		collWg.Wait()
+		close(collsDone)
+		close(rawLines)
+	}()
+
+	// Pipeline goroutine reads rawLines until the channel is closed.
+	pipelineDone := make(chan struct{})
+	go func() {
+		defer close(pipelineDone)
+		d.runPipeline(ctx, rawLines)
+	}()
+
+	// Aggregator flush goroutine — keeps memory bounded by removing idle IPs.
+	go d.runFlush(ctx)
+
+	// Socket server goroutine.
+	if d.socketPath != "" {
+		go d.serveSocket(ctx)
+	}
+
+	// Expire bans periodically.
+	go d.runExpireBans(ctx)
+
+	// Signal handling.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	select {
+	case sig := <-sigCh:
+		switch sig {
+		case syscall.SIGTERM:
+			slog.InfoContext(ctx, "daemon: SIGTERM — draining in-flight events")
+			cancelColls() // stop collectors → rawLines will close → pipeline drains
+			select {
+			case <-pipelineDone:
+				slog.InfoContext(ctx, "daemon: pipeline drained")
+			case <-time.After(drainTimeout):
+				slog.WarnContext(ctx, "daemon: drain timeout, forcing shutdown")
+			}
+		case syscall.SIGINT:
+			slog.InfoContext(ctx, "daemon: SIGINT — immediate shutdown")
+		}
+
+	case <-parentCtx.Done():
+		// Caller cancelled: drain briefly.
+		cancelColls()
+		select {
+		case <-pipelineDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
+
+	cancel()
+	slog.InfoContext(ctx, "daemon: stopped")
+	return nil
+}
+
+// runCollector wraps a single collector run with panic recovery and re-notifies
+// on unexpected crash (watchdog role for per-collector goroutines).
+func (d *Daemon) runCollector(ctx context.Context, c sdk.Collector, out chan<- sdk.RawLine) {
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			slog.ErrorContext(ctx, "daemon: collector panic recovered",
+				"panic", r, "stack", string(stack))
+			d.notifyPanic(ctx, fmt.Sprintf("collector panic: %v", r))
+		}
+	}()
+	if err := c.Run(ctx, out); err != nil && ctx.Err() == nil {
+		slog.ErrorContext(ctx, "daemon: collector error", "err", err)
+	}
+}
+
+// runPipeline reads raw lines, parses them into Events, feeds the aggregator,
+// evaluates rules, and dispatches Actions.  It exits when rawLines is closed.
+func (d *Daemon) runPipeline(ctx context.Context, rawLines <-chan sdk.RawLine) {
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			slog.ErrorContext(ctx, "daemon: pipeline panic recovered",
+				"panic", r, "stack", string(stack))
+			d.notifyPanic(ctx, fmt.Sprintf("pipeline panic: %v", r))
+		}
+	}()
+
+	for raw := range rawLines {
+		if ctx.Err() != nil {
+			return
+		}
+		d.processRaw(ctx, raw)
+	}
+}
+
+// processRaw parses a single RawLine and runs the full pipeline for each Event.
+func (d *Daemon) processRaw(ctx context.Context, raw sdk.RawLine) {
+	events, err := d.parse(raw)
+	if err != nil {
+		slog.DebugContext(ctx, "daemon: parse error", "source", raw.Source, "err", err)
+		return
+	}
+
+	for _, ev := range events {
+		d.agg.Add(ev)
+
+		verdicts := d.evaluateRules(ctx, ev.SourceIP)
+		if len(verdicts) == 0 {
+			continue
+		}
+
+		// Runtime allowlist (added via 'allow' command) is checked before decision.
+		if d.isRuntimeAllowlisted(ev.SourceIP) {
+			slog.DebugContext(ctx, "daemon: runtime-allowlisted — skipping", "ip", ev.SourceIP)
+			continue
+		}
+
+		action, err := d.decEng.Decide(ctx, verdicts)
+		if err != nil {
+			if err == decision.ErrRateLimited {
+				slog.WarnContext(ctx, "daemon: ban rate limit exceeded; pausing 1 s")
+				d.notifyCritical(ctx, "ban rate limit exceeded")
+				time.Sleep(time.Second)
+			} else {
+				slog.ErrorContext(ctx, "daemon: decide error", "ip", ev.SourceIP, "err", err)
+			}
+			continue
+		}
+
+		d.dispatch(ctx, action)
+	}
+}
+
+// parse returns Events from raw using the first matching parser.
+func (d *Daemon) parse(raw sdk.RawLine) ([]sdk.Event, error) {
+	for _, p := range d.parsers {
+		if p.Matches(raw.Source) {
+			return p.Parse(raw)
+		}
+	}
+	return nil, nil // no matching parser → silently ignore
+}
+
+// evaluateRules aggregates all windows for ip and collects triggered verdicts.
+func (d *Daemon) evaluateRules(ctx context.Context, ip netip.Addr) []sdk.Verdict {
+	now := time.Now()
+	var verdicts []sdk.Verdict
+	for _, w := range d.agg.Windows() {
+		agg := d.agg.Aggregate(ip, w, now)
+		verdicts = append(verdicts, d.ruleEng.Evaluate(ctx, agg)...)
+	}
+	return verdicts
+}
+
+// dispatch executes a decided Action: calls enforcer, notifier, and the test sink.
+func (d *Daemon) dispatch(ctx context.Context, action sdk.Action) {
+	slog.InfoContext(ctx, "daemon: action",
+		"op", action.Op, "ip", action.IP,
+		"strike", action.Strike, "ttl", action.TTL,
+		"reason", action.Reason,
+	)
+
+	if d.actionsSink != nil {
+		select {
+		case d.actionsSink <- action:
+		default:
+		}
+	}
+
+	if action.Op == "ban" && d.enforcer != nil {
+		t := sdk.Target{IP: action.IP, TTL: action.TTL}
+		if err := d.enforcer.Ban(ctx, t); err != nil {
+			slog.ErrorContext(ctx, "daemon: enforcer ban failed", "ip", action.IP, "err", err)
+			d.notifyCritical(ctx, fmt.Sprintf("enforcer ban failed for %s: %v", action.IP, err))
+		}
+	}
+
+	if d.notifier != nil && (action.Op == "ban" || action.Op == "dry_ban" || action.Op == "notify_only") {
+		msg := sdk.Notification{
+			Severity: severityFor(action.Op),
+			Title:    fmt.Sprintf("[%s] %s — strike %d", action.Op, action.IP, action.Strike),
+			Body:     action.Reason,
+			Action:   &action,
+		}
+		if err := d.notifier.Send(ctx, msg); err != nil {
+			slog.ErrorContext(ctx, "daemon: notifier error", "err", err)
+		}
+	}
+}
+
+// isRuntimeAllowlisted checks if ip is in the daemon's in-memory allowlist.
+func (d *Daemon) isRuntimeAllowlisted(ip netip.Addr) bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, p := range d.runtimeAllowlist {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// syncEnforcer loads active bans from the store and calls Enforcer.Sync.
+func (d *Daemon) syncEnforcer(ctx context.Context) error {
+	if d.enforcer == nil {
+		return nil
+	}
+	bans, err := d.store.ActiveBans(ctx)
+	if err != nil {
+		return fmt.Errorf("load active bans: %w", err)
+	}
+	targets := make([]sdk.Target, 0, len(bans))
+	for _, b := range bans {
+		targets = append(targets, sdk.Target{IP: b.IP, TTL: b.TTL})
+	}
+	return d.enforcer.Sync(ctx, targets)
+}
+
+// runFlush periodically removes stale aggregator buckets to bound memory.
+func (d *Daemon) runFlush(ctx context.Context) {
+	t := time.NewTicker(flushInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			d.agg.Flush(ctx, now.Add(-d.agg.Windows()[len(d.agg.Windows())-1]))
+		}
+	}
+}
+
+// runExpireBans periodically removes elapsed bans from the store.
+func (d *Daemon) runExpireBans(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			n, err := d.store.ExpireBans(ctx, now)
+			if err != nil {
+				slog.ErrorContext(ctx, "daemon: expire bans error", "err", err)
+				continue
+			}
+			if n > 0 {
+				slog.InfoContext(ctx, "daemon: expired bans", "count", n)
+				// Reconcile enforcer after expiry.
+				if err := d.syncEnforcer(ctx); err != nil {
+					slog.ErrorContext(ctx, "daemon: post-expire sync failed", "err", err)
+				}
+			}
+		}
+	}
+}
+
+// notifyPanic sends a critical notification about a recovered panic.
+func (d *Daemon) notifyPanic(ctx context.Context, msg string) {
+	if d.notifier == nil {
+		return
+	}
+	_ = d.notifier.Send(ctx, sdk.Notification{
+		Severity: "critical",
+		Title:    "daemon panic recovered",
+		Body:     msg,
+	})
+}
+
+// notifyCritical sends a critical system notification.
+func (d *Daemon) notifyCritical(ctx context.Context, msg string) {
+	if d.notifier == nil {
+		return
+	}
+	_ = d.notifier.Send(ctx, sdk.Notification{
+		Severity: "critical",
+		Title:    msg,
+		Body:     msg,
+	})
+}
+
+func severityFor(op string) string {
+	switch op {
+	case "ban":
+		return "warn"
+	case "dry_ban":
+		return "info"
+	case "notify_only":
+		return "info"
+	default:
+		return "info"
+	}
+}

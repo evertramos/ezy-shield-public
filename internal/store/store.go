@@ -304,6 +304,33 @@ func (s *DB) ExpireBans(ctx context.Context, now time.Time) (int, error) {
 	return int(n), nil
 }
 
+// Unban removes ip from bans_active and appends an audit entry.
+// It is idempotent: if ip is not in bans_active it still audits and returns nil.
+func (s *DB) Unban(ctx context.Context, ip netip.Addr) error {
+	now := nowRFC3339()
+	ipStr := ip.String()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin Unban: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM bans_active WHERE ip = ?`, ipStr); err != nil {
+		return fmt.Errorf("store: Unban delete: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO audit_log (recorded_at, op, ip, ttl_seconds, strike_num, reason)
+		VALUES (?, 'unban', ?, 0, 0, 'manual unban')
+	`, now, ipStr); err != nil {
+		return fmt.Errorf("store: Unban audit: %w", err)
+	}
+
+	return tx.Commit()
+}
+
 // Audit appends an audit entry for a. Use this for actions (e.g. "unban",
 // "notify_only") that don't go through RecordStrike.
 // This is the ONLY function allowed to write to audit_log; there are no

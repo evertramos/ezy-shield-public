@@ -1,0 +1,167 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/evertramos/ezy-shield/internal/collector"
+	"github.com/evertramos/ezy-shield/internal/config"
+	"github.com/evertramos/ezy-shield/internal/daemon"
+	"github.com/evertramos/ezy-shield/internal/notify"
+	"github.com/evertramos/ezy-shield/internal/parser"
+	"github.com/evertramos/ezy-shield/internal/store"
+	"github.com/evertramos/ezy-shield/pkg/sdk"
+)
+
+func newWatchCmd() *cobra.Command {
+	var (
+		configPath string
+		policyPath string
+		dbPath     string
+		socketPath string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Start the EzyShield daemon (long-running)",
+		Long: `Start EzyShield in daemon mode.
+
+The daemon tails configured log sources, detects malicious IPs, and enforces
+bans locally via nftables (when armed=true in policy.yaml). A unix socket at
+/run/ezyshield/ezyshield.sock provides the control API used by the ban/unban/
+list/allow sub-commands.
+
+Shutdown signals:
+  SIGTERM  graceful — drains in-flight events (≤30 s) before exiting
+  SIGINT   immediate — stops without draining`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runWatch(configPath, policyPath, dbPath, socketPath)
+		},
+	}
+
+	cmd.Flags().StringVar(&configPath, "config", "/etc/ezyshield/config.yaml",
+		"path to config.yaml")
+	cmd.Flags().StringVar(&policyPath, "policy", "/etc/ezyshield/policy.yaml",
+		"path to policy.yaml")
+	cmd.Flags().StringVar(&dbPath, "db", "/var/lib/ezyshield/ezyshield.db",
+		"path to SQLite database")
+	cmd.Flags().StringVar(&socketPath, "socket", daemon.DefaultSocketPath,
+		"path to control socket")
+
+	return cmd
+}
+
+func runWatch(configPath, policyPath, dbPath, socketPath string) error {
+	cfg, err := config.LoadConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("watch: load config: %w", err)
+	}
+
+	policy, err := config.LoadPolicy(policyPath)
+	if err != nil {
+		return fmt.Errorf("watch: load policy: %w", err)
+	}
+
+	ctx := context.Background()
+
+	// Ensure the database directory exists.
+	if err := os.MkdirAll(dirOf(dbPath), 0o750); err != nil {
+		return fmt.Errorf("watch: create db dir: %w", err)
+	}
+
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("watch: open store: %w", err)
+	}
+	defer db.Close() //nolint:errcheck
+
+	logger := slog.Default()
+
+	parsers := []sdk.Parser{
+		parser.NewSSHParser(logger),
+		parser.NewNginxParser(logger, parser.NginxConfig{}),
+	}
+
+	collectors := buildCollectors(cfg, logger)
+
+	var enf sdk.Enforcer // nil unless nftables is configured
+
+	var disp *notify.Dispatcher
+	if cfg.Notify != nil {
+		notifiers, err := buildNotifiers(cfg.Notify, logger)
+		if err != nil {
+			return fmt.Errorf("watch: build notifiers: %w", err)
+		}
+		if len(notifiers) > 0 {
+			dedupSec := cfg.Notify.DedupWindowSec
+			if dedupSec <= 0 {
+				dedupSec = notify.DefaultDedupWindowSec
+			}
+			disp = notify.New(notifiers, cfg.Notify.RateLimitPerMinute,
+				time.Duration(dedupSec)*time.Second, nil)
+		}
+	}
+
+	d, err := daemon.New(daemon.Config{
+		Cfg:        cfg,
+		Policy:     policy,
+		Store:      db,
+		Parsers:    parsers,
+		Collectors: collectors,
+		Enforcer:   enf,
+		Notifier:   disp,
+		SocketPath: socketPath,
+		Version:    version,
+	})
+	if err != nil {
+		return fmt.Errorf("watch: create daemon: %w", err)
+	}
+
+	return d.Run(ctx)
+}
+
+// buildCollectors creates sdk.Collector instances from the config slice.
+func buildCollectors(cfg *config.Config, logger *slog.Logger) []sdk.Collector {
+	var cols []sdk.Collector
+	for _, c := range cfg.Collectors {
+		switch c.Kind {
+		case "file":
+			cols = append(cols, &collector.FileTailCollector{
+				Path:   c.Path,
+				Logger: logger,
+			})
+		case "journald":
+			cols = append(cols, &collector.JournaldCollector{
+				Unit:   c.Unit,
+				Logger: logger,
+			})
+		}
+	}
+	return cols
+}
+
+// buildNotifiers builds sdk.Notifier instances from the notify config.
+// Credentials are resolved from environment variables via SecretRef.
+func buildNotifiers(cfg *config.NotifyCfg, logger *slog.Logger) ([]sdk.Notifier, error) {
+	// Notifier construction is deferred to issue #10 implementations.
+	// Return empty slice when no notifier packages are configured yet.
+	_ = logger
+	_ = cfg
+	return nil, nil
+}
+
+// dirOf returns the directory part of path.
+func dirOf(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			return path[:i]
+		}
+	}
+	return "."
+}

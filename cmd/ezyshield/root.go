@@ -28,6 +28,11 @@ Commands read as:  ezyshield <verb>   (equivalent to: ezy shield <verb>)`,
 		newDoctorCmd(),
 		newCompletionCmd(root),
 		newTestNotifyCmd(),
+		newWatchCmd(),
+		newBanCmd(),
+		newUnbanCmd(),
+		newListCmd(),
+		newAllowCmd(),
 	)
 
 	return root
