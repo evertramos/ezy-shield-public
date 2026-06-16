@@ -6,38 +6,40 @@ run:
 linters:
   default: none
   enable:
-    - govet       # catches structural errors (shadow, printf, ...)
-    - errcheck    # disallow silently dropped errors
-    - staticcheck # SA + style checks (replaces megacheck)
-    - gosec       # security-focused checks (G101-G601)
-    - misspell    # typos in comments/strings
-    - revive      # golint replacement
-    - unconvert   # unnecessary type conversions
-    - ineffassign # assignments whose result is never used
-    - noctx       # HTTP requests must use context
+    - govet
+    - errcheck
+    - staticcheck
+    - gosec
+    - misspell
+    - revive
+    - unconvert
+    - ineffassign
+    - noctx
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    gosec:
+      severity: low
+      confidence: low
+    revive:
+      rules:
+        - name: exported
+          arguments:
+            - checkPrivateReceivers
+            - sayRepetitiveInsteadOfStutters
+  exclusions:
+    rules:
+      - path: "^cmd/"
+        linters: [revive]
+        text: "exported"
 
 formatters:
   enable:
-    - gofmt       # formatting (also checked separately in CI)
-
-linters-settings:
-  govet:
-    enable-all: true
-  gosec:
-    severity: low
-    confidence: low
-  revive:
-    rules:
-      - name: exported
-        arguments:
-          - checkPrivateReceivers
-          - sayRepetitiveInsteadOfStutters
+    - gofmt
 
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
-  exclude-rules:
-    # main() in cmd packages is allowed to call os.Exit and use fmt
-    - path: "^cmd/"
-      linters: [revive]
-      text: "exported"

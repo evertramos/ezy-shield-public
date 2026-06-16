@@ -9,7 +9,6 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ISSUES_FILE="$REPO_ROOT/.ezy/plans/ISSUES.md"
 PIPELINE="$REPO_ROOT/scripts/run-pipeline.sh"
 MAX_ISSUE=10
 DRY_RUN=false
