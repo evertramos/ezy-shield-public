@@ -162,6 +162,54 @@ show_status() {
   fi
 }
 
+# ─── Revisa a PR via Claude Code ────────────────────────────────────────────
+check_pr() {
+  local pr_num="$1"
+  info "Revisando PR #$pr_num via Claude Code..."
+
+  local diff
+  diff=$(gh pr diff "$pr_num")
+
+  local pr_body
+  pr_body=$(gh pr view "$pr_num" --json body -q '.body')
+
+  local linked_issue
+  linked_issue=$(echo "$pr_body" | grep -oP 'Closes #\K[0-9]+' | head -1)
+
+  local issue_criteria=""
+  if [[ -n "$linked_issue" ]]; then
+    issue_criteria=$(extract_issue "$linked_issue" | sed -n '/^---BODY---$/,$p' | tail -n +2)
+  fi
+
+  local prompt="Você é o revisor de segurança do EzyShield. Revise esta PR #${pr_num}.
+
+Lê:
+- .ezy/agents/AGENTS.md (Hard Rules)
+- docs/SECURITY-REVIEW.md (playbook de revisão)
+
+DIFF da PR:
+\`\`\`
+${diff}
+\`\`\`
+
+BODY da PR:
+${pr_body}
+
+ACCEPTANCE CRITERIA da issue #${linked_issue:-'N/A'}:
+${issue_criteria:-'Não encontrado'}
+
+Sua tarefa:
+1. Verifique se TODOS os acceptance criteria estão atendidos (PASS/FAIL cada um)
+2. Aplique docs/SECURITY-REVIEW.md seção a seção (§1-§10): FINDING (file:line + why + fix) | OK | N/A
+3. Verifique: segredos no código? shell injection? allowlist respeitada? bind non-localhost?
+4. Dê um VEREDICTO final: APPROVE ou REQUEST CHANGES (com lista do que corrigir)
+
+Seja direto e específico. Cite file:line quando encontrar problema."
+
+  cd "$REPO_ROOT"
+  claude --dangerously-skip-permissions -p "$prompt"
+}
+
 # ─── Main ───────────────────────────────────────────────────────────────────
 main() {
   cd "$REPO_ROOT"
@@ -206,6 +254,14 @@ main() {
       fi
       execute_issue "$num"
       ;;
+    check-pr)
+      local pr_num="${num:-}"
+      if [[ -z "$pr_num" ]]; then
+        pr_num=$(gh pr list --state open --limit 1 --json number -q '.[0].number')
+        [[ -z "$pr_num" ]] && { warn "Nenhuma PR aberta."; exit 0; }
+      fi
+      check_pr "$pr_num"
+      ;;
     *)
       echo "Uso: $0 <comando> [numero_issue]"
       echo ""
@@ -214,11 +270,13 @@ main() {
       echo "  create [N]       — Cria a issue #N (ou a próxima na fila)"
       echo "  execute [N]      — Executa Claude Code na issue #N (ou a aberta)"
       echo "  run [N]          — Cria + executa em sequência"
+      echo "  check-pr [N]     — Revisa a PR #N (ou a aberta) via Claude Code"
       echo ""
       echo "Exemplo de fluxo:"
       echo "  $0 status        # vê onde está"
       echo "  $0 run            # cria próxima issue e implementa"
-      echo "  # ... revisa a PR, faz merge ..."
+      echo "  $0 check-pr      # revisa a PR aberta"
+      echo "  # ... aprova e faz merge ..."
       echo "  $0 run            # próxima issue automaticamente"
       ;;
   esac
