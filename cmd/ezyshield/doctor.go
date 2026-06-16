@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -205,7 +206,8 @@ func checkJournaldReadable() CheckResult {
 
 	// Quick probe: list 0 lines; non-zero exit means access is denied.
 	// G204: jctlPath is from LookPath("journalctl"), not user input.
-	out, err := exec.Command(jctlPath, "-n", "0", "--no-pager").CombinedOutput() //nolint:gosec
+	ctx := context.Background()
+	out, err := exec.CommandContext(ctx, jctlPath, "-n", "0", "--no-pager").CombinedOutput() //nolint:gosec
 	if err != nil {
 		return CheckResult{
 			Name:   "journald: readable",
