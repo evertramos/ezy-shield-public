@@ -234,13 +234,13 @@ func (s *DB) ActiveBans(ctx context.Context) ([]sdk.Action, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: ActiveBans: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []sdk.Action
 	for rows.Next() {
 		var (
 			ipStr     string
-			bannedAt  string
+			bannedAt  string // kept in SELECT for audit/debug; unused in TTL calc
 			expiresAt sql.NullString
 			strikeNum int
 			reason    string
@@ -256,15 +256,15 @@ func (s *DB) ActiveBans(ctx context.Context) ([]sdk.Action, error) {
 
 		var ttl time.Duration
 		if expiresAt.Valid {
-			bt, err := time.Parse(time.RFC3339Nano, bannedAt)
-			if err != nil {
-				return nil, fmt.Errorf("store: parse banned_at: %w", err)
-			}
 			et, err := time.Parse(time.RFC3339Nano, expiresAt.String)
 			if err != nil {
 				return nil, fmt.Errorf("store: parse expires_at: %w", err)
 			}
-			ttl = et.Sub(bt)
+			remaining := time.Until(et)
+			if remaining < 0 {
+				remaining = 0
+			}
+			ttl = remaining
 		}
 
 		out = append(out, sdk.Action{
@@ -279,11 +279,24 @@ func (s *DB) ActiveBans(ctx context.Context) ([]sdk.Action, error) {
 }
 
 // ExpireBans removes bans whose expires_at is before now from bans_active.
-// Returns the number of rows removed.
+// Returns the number of rows removed. Writes an audit entry for each expired ban.
 func (s *DB) ExpireBans(ctx context.Context, now time.Time) (int, error) {
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+
+	// Audit expired bans before deleting them.
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO audit_log (recorded_at, op, ip, ttl_seconds, strike_num, reason)
+		SELECT ?, 'expire', ip, 0, strike_num, 'ttl expired'
+		FROM bans_active
+		WHERE expires_at IS NOT NULL AND expires_at < ?
+	`, nowStr, nowStr)
+	if err != nil {
+		return 0, fmt.Errorf("store: ExpireBans audit: %w", err)
+	}
+
 	res, err := s.db.ExecContext(ctx, `
 		DELETE FROM bans_active WHERE expires_at IS NOT NULL AND expires_at < ?
-	`, now.UTC().Format(time.RFC3339Nano))
+	`, nowStr)
 	if err != nil {
 		return 0, fmt.Errorf("store: ExpireBans: %w", err)
 	}
