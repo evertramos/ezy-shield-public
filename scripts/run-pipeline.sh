@@ -10,9 +10,6 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ISSUES_FILE="$REPO_ROOT/.ezy/plans/ISSUES.md"
-AGENTS_FILE="$REPO_ROOT/.ezy/agents/AGENTS.md"
-ARCH_FILE="$REPO_ROOT/.ezy/ARCHITECTURE.md"
-SECURITY_REVIEW="$REPO_ROOT/docs/SECURITY-REVIEW.md"
 
 # Cores
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
