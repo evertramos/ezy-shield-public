@@ -14,6 +14,7 @@ LDFLAGS := -X main.version=$(VERSION) \
 
 build:
 	$(GOFLAGS) $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY_DIR)/ezyshield ./cmd/ezyshield
+	$(GOFLAGS) $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY_DIR)/ezyshield-enforcer ./cmd/ezyshield-enforcer
 
 lint:
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed on:"; echo "$$out"; exit 1; fi

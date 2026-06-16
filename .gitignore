@@ -31,3 +31,5 @@ __pycache__/
 # Build
 dist/
 build/
+bin/
+coverage.out
