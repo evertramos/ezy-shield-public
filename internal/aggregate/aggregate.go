@@ -25,15 +25,19 @@ type entry struct {
 }
 
 type ipBucket struct {
-	entries []entry
+	entries  []entry
+	lastSeen time.Time
 }
 
 // Aggregator maintains per-IP sliding-window event counts and capped samples.
 // Events older than the longest configured window are evicted on every Add call.
+// When maxIPs > 0 the bucket for the least-recently-seen IP is evicted once the
+// count exceeds the cap, bounding memory growth regardless of attack breadth.
 type Aggregator struct {
 	windows   []time.Duration // all configured windows
 	maxWindow time.Duration   // longest window; controls eviction horizon
 	maxSamp   int             // sample cap
+	maxIPs    int             // LRU cap; 0 = unlimited
 	mu        sync.Mutex
 	buckets   map[netip.Addr]*ipBucket
 }
@@ -59,6 +63,22 @@ func New(windows []time.Duration, maxSamples int) *Aggregator {
 	}
 }
 
+// WithMaxIPs sets the maximum number of per-IP buckets retained in memory.
+// When the limit is exceeded, the bucket least-recently-seen is evicted.
+// A value ≤ 0 disables the cap (the default).
+// WithMaxIPs returns the receiver for chaining with New().
+func (a *Aggregator) WithMaxIPs(maxIPs int) *Aggregator {
+	a.maxIPs = maxIPs
+	return a
+}
+
+// Len returns the number of distinct IPs currently tracked.
+func (a *Aggregator) Len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.buckets)
+}
+
 // Windows returns the configured sliding windows.
 // Useful for callers that need to know which window durations to request.
 func (a *Aggregator) Windows() []time.Duration {
@@ -78,6 +98,7 @@ func (a *Aggregator) Add(ev sdk.Event) {
 	}
 
 	b.entries = append(b.entries, entry{at: ev.Time, ev: ev})
+	b.lastSeen = ev.Time
 
 	// Evict entries outside the longest window.
 	cutoff := ev.Time.Add(-a.maxWindow)
@@ -87,6 +108,29 @@ func (a *Aggregator) Add(ev sdk.Event) {
 	}
 	if trim > 0 {
 		b.entries = b.entries[trim:]
+	}
+
+	// LRU IP cap: evict the least-recently-seen bucket when over the limit.
+	if a.maxIPs > 0 && len(a.buckets) > a.maxIPs {
+		a.evictLRU()
+	}
+}
+
+// evictLRU removes the bucket with the oldest lastSeen timestamp.
+// Must be called with a.mu held.
+func (a *Aggregator) evictLRU() {
+	var lruIP netip.Addr
+	var lruTime time.Time
+	first := true
+	for ip, b := range a.buckets {
+		if first || b.lastSeen.Before(lruTime) {
+			lruIP = ip
+			lruTime = b.lastSeen
+			first = false
+		}
+	}
+	if lruIP.IsValid() {
+		delete(a.buckets, lruIP)
 	}
 }
 
