@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -32,7 +33,7 @@ func runStatus(cmd *cobra.Command, socketPath string) error {
 		return printStatus(cmd, "stopped", "daemon not running")
 	}
 
-	conn, err := net.Dial("unix", socketPath)
+	conn, err := (&net.Dialer{}).DialContext(context.Background(), "unix", socketPath)
 	if err != nil {
 		return printStatus(cmd, "stopped", fmt.Sprintf("socket exists but cannot connect: %v", err))
 	}

@@ -1,4 +1,4 @@
-.PHONY: build lint test clean
+.PHONY: build lint test clean docker-test
 
 BINARY_DIR := bin
 GO         := go
@@ -25,3 +25,9 @@ test:
 
 clean:
 	rm -rf $(BINARY_DIR) coverage.out
+
+# Roda lint + test dentro de um container (não precisa de ferramentas instaladas no host)
+docker-test:
+	docker run --rm -v "$(PWD)":/app -w /app \
+		golangci/golangci-lint:latest \
+		sh -c "gofmt -l . && go vet ./... && golangci-lint run ./... && CGO_ENABLED=1 go test -race ./..."
