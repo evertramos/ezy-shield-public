@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/evertramos/ezy-shield/internal/collector"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/daemon"
+	"github.com/evertramos/ezy-shield/internal/enforce"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/parser"
 	"github.com/evertramos/ezy-shield/internal/store"
@@ -110,7 +112,19 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 
 	collectors := buildCollectors(cfg, logger)
 
-	var enf sdk.Enforcer // nil unless nftables is configured
+	var enf sdk.Enforcer
+	if cfg.Enforce != nil && cfg.Enforce.NFTables != nil {
+		sockPath := cfg.Enforce.NFTables.Socket
+		if sockPath == "" {
+			sockPath = enforce.DefaultSocketPath
+		}
+		if _, err := os.Stat(sockPath); err != nil {
+			slog.Warn("enforcer socket not present at startup; bans will be stored but not applied until helper starts",
+				"socket", sockPath, "err", err)
+		}
+		allowlist := parseAllowlist(policy)
+		enf = enforce.New(sockPath, allowlist)
+	}
 
 	var disp *notify.Dispatcher
 	if cfg.Notify != nil {
@@ -191,4 +205,22 @@ func dirOf(path string) string {
 		}
 	}
 	return "."
+}
+
+// parseAllowlist builds a []netip.Prefix from policy allowlist + admin_cidrs.
+func parseAllowlist(policy *config.Policy) []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, s := range policy.Allowlist {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			prefixes = append(prefixes, p)
+		} else if a, err := netip.ParseAddr(s); err == nil {
+			prefixes = append(prefixes, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	for _, s := range policy.AdminCIDRs {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			prefixes = append(prefixes, p)
+		}
+	}
+	return prefixes
 }

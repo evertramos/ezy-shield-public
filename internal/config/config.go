@@ -84,8 +84,9 @@ type EnforceCfg struct {
 
 // NFTablesCfg holds nftables enforcer settings.
 type NFTablesCfg struct {
-	Table string `yaml:"table"`
-	Set   string `yaml:"set"`
+	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield/enforcer.sock
+	Table  string `yaml:"table"`
+	Set    string `yaml:"set"`
 }
 
 // AICfg holds AI provider settings.
