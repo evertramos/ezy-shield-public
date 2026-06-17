@@ -317,3 +317,66 @@ func TestSocketHandlers(t *testing.T) {
 		}
 	})
 }
+
+// TestEndToEnd_Armed_EnforcerBanCalled verifies that when armed=true and a mock
+// enforcer is wired, Ban() is called on the enforcer for a triggered rule.
+func TestEndToEnd_Armed_EnforcerBanCalled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	db, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	policy := &config.Policy{
+		Armed:            true,
+		BanThreshold:     config.DefaultBanThreshold,
+		ObserveThreshold: config.DefaultObserveThreshold,
+		MaxBansPerMinute: config.DefaultMaxBansPerMinute,
+		Strikes:          config.DefaultStrikes,
+	}
+
+	enf := &fakeEnforcer{}
+	attacker := netip.MustParseAddr("198.51.100.7")
+	fc := &fakeCollector{lines: bruteforceLines(attacker, 6)}
+	actionsCh := make(chan sdk.Action, 32)
+
+	d, err := New(Config{
+		Policy:     policy,
+		Store:      db,
+		Parsers:    []sdk.Parser{parser.NewSSHParser(slog.Default())},
+		Collectors: []sdk.Collector{fc},
+		Enforcer:   enf,
+		SocketPath: "",
+		MaxIPs:     100,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.SetActionsSink(actionsCh)
+
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- d.Run(ctx) }()
+
+	var got sdk.Action
+	select {
+	case got = <-actionsCh:
+	case <-ctx.Done():
+		t.Fatal("timeout: no action received within deadline")
+	}
+
+	cancel()
+	<-daemonDone
+
+	if got.Op != "ban" {
+		t.Errorf("action Op = %q, want \"ban\"", got.Op)
+	}
+	if got.IP != attacker {
+		t.Errorf("action IP = %v, want %v", got.IP, attacker)
+	}
+	if enf.BanCount() == 0 {
+		t.Error("enforcer: expected Ban() to be called at least once, got 0")
+	}
+}
