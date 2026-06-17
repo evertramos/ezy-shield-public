@@ -15,7 +15,7 @@ import (
 	"github.com/evertramos/ezy-shield/pkg/sdk"
 )
 
-const testAPIKey = "sk-ant-FAKEFAKEFAKEFAKE-SECRETSECRET"
+const testAPIKey = "sk-ant-FAKEFAKEFAKEFAKE-SECRETSECRET" //nolint:gosec // G101: intentionally fake key for secret-leak testing
 
 // makeProviderWithKey constructs a provider with the given API key instead of
 // relying on config resolution, for direct secret-leak testing.
