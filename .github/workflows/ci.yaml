@@ -99,6 +99,36 @@ jobs:
           check-jsonschema --schemafile docs/schemas/config/config.schema.json configs/config.yaml
           check-jsonschema --schemafile docs/schemas/config/policy.schema.json configs/policy.yaml
 
+  fuzz:
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Fuzz SSH parser (10s)
+        run: go test -fuzz=FuzzSSHParser -fuzztime=10s ./internal/parser/
+      - name: Fuzz Nginx parser (10s)
+        run: go test -fuzz=FuzzNginxParser -fuzztime=10s ./internal/parser/
+
+  govulncheck:
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Check for known vulnerabilities
+        run: govulncheck ./...
+
   security-review-gate:
     # Reminds/enforces the security review on PRs that touch critical (🔴) paths.
     if: github.event_name == 'pull_request'
