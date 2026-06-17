@@ -382,3 +382,129 @@ func TestMultipleIPs(t *testing.T) {
 		}
 	}
 }
+
+// TestUpsertScanRecord_and_ScanBaseline exercises the scan persistence path.
+func TestUpsertScanRecord_and_ScanBaseline(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	r := store.ScanRecord{
+		Proto:     "tcp",
+		LocalAddr: "0.0.0.0:22",
+		PID:       1234,
+		ExePath:   "/usr/sbin/sshd",
+		UID:       0,
+		UserName:  "root",
+		IsPublic:  true,
+		OwnerType: "systemd",
+		UnitName:  "ssh.service",
+		LogSource: "journald://ssh.service",
+	}
+
+	if err := db.UpsertScanRecord(ctx, r); err != nil {
+		t.Fatalf("UpsertScanRecord: %v", err)
+	}
+
+	records, err := db.ScanBaseline(ctx)
+	if err != nil {
+		t.Fatalf("ScanBaseline: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("want 1 record, got %d", len(records))
+	}
+	got := records[0]
+	if got.Proto != r.Proto {
+		t.Errorf("Proto: want %q, got %q", r.Proto, got.Proto)
+	}
+	if got.LocalAddr != r.LocalAddr {
+		t.Errorf("LocalAddr: want %q, got %q", r.LocalAddr, got.LocalAddr)
+	}
+	if got.ExePath != r.ExePath {
+		t.Errorf("ExePath: want %q, got %q", r.ExePath, got.ExePath)
+	}
+	if !got.IsPublic {
+		t.Error("IsPublic: want true, got false")
+	}
+	if got.UnitName != r.UnitName {
+		t.Errorf("UnitName: want %q, got %q", r.UnitName, got.UnitName)
+	}
+	if got.LogSource != r.LogSource {
+		t.Errorf("LogSource: want %q, got %q", r.LogSource, got.LogSource)
+	}
+}
+
+// TestUpsertScanRecord_Upsert verifies the UNIQUE(proto, local_addr) constraint
+// causes a metadata update (not a duplicate row) on re-scan.
+func TestUpsertScanRecord_Upsert(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	base := store.ScanRecord{
+		Proto:     "tcp",
+		LocalAddr: "0.0.0.0:80",
+		PID:       100,
+		ExePath:   "/usr/bin/nginx",
+		UID:       33,
+		UserName:  "www-data",
+		IsPublic:  true,
+		OwnerType: "systemd",
+		UnitName:  "nginx.service",
+		LogSource: "journald://nginx.service",
+	}
+	if err := db.UpsertScanRecord(ctx, base); err != nil {
+		t.Fatalf("UpsertScanRecord initial: %v", err)
+	}
+
+	// Re-upsert with updated PID (process restarted) and new container name.
+	updated := base
+	updated.PID = 999
+	updated.ContainerName = "my-nginx"
+	if err := db.UpsertScanRecord(ctx, updated); err != nil {
+		t.Fatalf("UpsertScanRecord update: %v", err)
+	}
+
+	records, err := db.ScanBaseline(ctx)
+	if err != nil {
+		t.Fatalf("ScanBaseline: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("upsert must not create duplicate rows: got %d records", len(records))
+	}
+	if records[0].PID != 999 {
+		t.Errorf("PID: want 999 after upsert, got %d", records[0].PID)
+	}
+	if records[0].ContainerName != "my-nginx" {
+		t.Errorf("ContainerName: want my-nginx, got %q", records[0].ContainerName)
+	}
+}
+
+// TestScanBaseline_MultipleProtocols verifies tcp and tcp6 rows are independent.
+func TestScanBaseline_MultipleProtocols(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	records := []store.ScanRecord{
+		{Proto: "tcp", LocalAddr: "0.0.0.0:22", ExePath: "/usr/sbin/sshd",
+			OwnerType: "systemd", UnitName: "ssh.service", IsPublic: true,
+			LogSource: "journald://ssh.service"},
+		{Proto: "tcp6", LocalAddr: "[::]:22", ExePath: "/usr/sbin/sshd",
+			OwnerType: "systemd", UnitName: "ssh.service", IsPublic: true,
+			LogSource: "journald://ssh.service"},
+		{Proto: "tcp", LocalAddr: "127.0.0.1:5432", ExePath: "/usr/bin/postgres",
+			OwnerType: "systemd", UnitName: "postgresql.service",
+			LogSource: "journald://postgresql.service"},
+	}
+	for _, r := range records {
+		if err := db.UpsertScanRecord(ctx, r); err != nil {
+			t.Fatalf("UpsertScanRecord %s %s: %v", r.Proto, r.LocalAddr, err)
+		}
+	}
+
+	got, err := db.ScanBaseline(ctx)
+	if err != nil {
+		t.Fatalf("ScanBaseline: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("want 3 records, got %d", len(got))
+	}
+}

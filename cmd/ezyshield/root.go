@@ -33,6 +33,7 @@ Commands read as:  ezyshield <verb>   (equivalent to: ezy shield <verb>)`,
 		newUnbanCmd(),
 		newListCmd(),
 		newAllowCmd(),
+		newScanCmd(),
 	)
 
 	return root
