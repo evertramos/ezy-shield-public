@@ -60,6 +60,19 @@ addressed. "Looks fine" is not a review — cite file:line, why, and the fix.
 - Conventional commits: `feat(enforce): add bunny edge blocker`, `fix(parser): nginx ipv6`
 - PR template checklist must be completed; CI (lint, test, CodeQL) is required to merge.
 
+## Security test gates (mandatory CI — do not break)
+
+| Gate | What it guards |
+|------|---------------|
+| `FuzzSSHParser` / `FuzzNginxParser` | Parser panic-safety on hostile bytes; run with `-fuzztime=10s` in CI, longer locally |
+| `govulncheck ./...` | Known CVEs in module graph |
+| `gosec` (via golangci-lint) | Static security linting |
+| `internal/decision/antilockout_test.go` | SSH peer / allowlist / CDN range can never be banned (§2 SECURITY-REVIEW) |
+| `internal/ai/prompt_injection_test.go` | Hostile log content excluded from AI payload; off-schema responses fall back to rules; policy clamps (§5 SECURITY-REVIEW) |
+| `internal/config/secret_leak_test.go` + `internal/ai/secret_leak_test.go` | Tokens never appear in errors, logs, or request bodies (§4 SECURITY-REVIEW) |
+
+Adding a new parser → add a `FuzzXxxParser` with seeds: malformed, oversized (>4 KB), binary, ANSI, CRLF injection.
+
 ## Things Agents Commonly Get Wrong Here (read twice)
 
 - Forgetting TTL expiry/reconcile when adding a new Enforcer (implement `Sync`)

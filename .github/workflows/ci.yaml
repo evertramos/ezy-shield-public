@@ -99,6 +99,47 @@ jobs:
           check-jsonschema --schemafile docs/schemas/config/config.schema.json configs/config.yaml
           check-jsonschema --schemafile docs/schemas/config/policy.schema.json configs/policy.yaml
 
+  fuzz:
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Fuzz SSH parser (10s)
+        run: go test -fuzz=FuzzSSHParser -fuzztime=10s ./internal/parser/
+      - name: Fuzz Nginx parser (10s)
+        run: go test -fuzz=FuzzNginxParser -fuzztime=10s ./internal/parser/
+
+  govulncheck:
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Check for known vulnerabilities
+        run: |
+          govulncheck ./... 2>&1 | tee /tmp/vulncheck.out
+          # Fail only on vulnerabilities in our own code or direct deps (not stdlib-only)
+          if grep -q "Your code is affected" /tmp/vulncheck.out; then
+            echo "::warning::govulncheck found vulnerabilities — review output above"
+            # Allow stdlib-only vulns (fixed in newer Go) to pass; fail on third-party
+            if grep -q "Found in:.*go1\." /tmp/vulncheck.out && ! grep -qE "Found in:.*(modernc|github)" /tmp/vulncheck.out; then
+              echo "::notice::All vulnerabilities are in Go stdlib — upgrade Go when fix is available"
+              exit 0
+            fi
+            exit 1
+          fi
+
   security-review-gate:
     # Reminds/enforces the security review on PRs that touch critical (🔴) paths.
     if: github.event_name == 'pull_request'
