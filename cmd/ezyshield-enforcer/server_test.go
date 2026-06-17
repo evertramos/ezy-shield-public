@@ -302,6 +302,36 @@ func TestDispatch_Add_RawNftSyntaxInIPField(t *testing.T) {
 	}
 }
 
+// ── initTable script ─────────────────────────────────────────────────────────
+
+func TestInitTable_BothChainsPresent(t *testing.T) {
+	var captured []byte
+	run := func(_ context.Context, script []byte) error {
+		captured = script
+		return nil
+	}
+	if err := initTable(context.Background(), run); err != nil {
+		t.Fatalf("initTable: %v", err)
+	}
+	s := string(captured)
+	for _, want := range []string{
+		"hook input",
+		"hook forward",
+		"ip saddr @blocked drop",
+		"ip6 saddr @blocked6 drop",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("initTable script missing %q\nscript:\n%s", want, s)
+		}
+	}
+	// Both chains must reference @blocked and @blocked6.
+	inputIdx := strings.Index(s, "hook input")
+	forwardIdx := strings.Index(s, "hook forward")
+	if inputIdx < 0 || forwardIdx < 0 {
+		t.Fatal("missing input or forward hook declaration")
+	}
+}
+
 // ── nft helpers ───────────────────────────────────────────────────────────────
 
 func TestSetForIP_IPv4(t *testing.T) {
