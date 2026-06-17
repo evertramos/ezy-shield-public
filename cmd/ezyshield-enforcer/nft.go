@@ -45,17 +45,23 @@ func realNftRunner(ctx context.Context, script []byte) error {
 	return nil
 }
 
-// initTable creates the ezyshield table, sets, and input chain idempotently.
-// The chain rules are rebuilt on every start to avoid duplicates:
+// initTable creates the ezyshield table, sets, input chain, and forward chain
+// idempotently. Rules are rebuilt on every start to avoid duplicates:
 // flush chain (no-op on empty chain) then re-add.
+// The forward chain is required to block traffic destined for Docker/container
+// ports, which reach the host via DNAT and traverse the FORWARD hook, not INPUT.
 func initTable(ctx context.Context, run nftRunner) error {
 	script := `add table inet ezyshield
 add set inet ezyshield blocked { type ipv4_addr ; flags interval,timeout ; auto-merge ; }
 add set inet ezyshield blocked6 { type ipv6_addr ; flags interval,timeout ; auto-merge ; }
-add chain inet ezyshield input { type filter hook input priority 0 ; policy accept ; }
+add chain inet ezyshield input { type filter hook input priority filter ; policy accept ; }
 flush chain inet ezyshield input
 add rule inet ezyshield input ip saddr @blocked drop
 add rule inet ezyshield input ip6 saddr @blocked6 drop
+add chain inet ezyshield forward { type filter hook forward priority filter ; policy accept ; }
+flush chain inet ezyshield forward
+add rule inet ezyshield forward ip saddr @blocked drop
+add rule inet ezyshield forward ip6 saddr @blocked6 drop
 `
 	return run(ctx, []byte(script))
 }
