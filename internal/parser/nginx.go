@@ -26,6 +26,13 @@ var reNginxCombined = regexp.MustCompile(
 	`^(\S+)\s+-\s+\S+\s+\[[^\]]+\]\s+"([A-Z]{1,16})\s+(\S+)\s+\S+"\s+(\d{1,3})\s+(\d+|-)\s+"[^"]*"\s+"([^"]*)"`,
 )
 
+// reNginxVhostCombined matches the nginx-proxy/jwilder vhost-prefixed combined format:
+//
+//	$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+var reNginxVhostCombined = regexp.MustCompile(
+	`^\S+\s+(\S+)\s+-\s+\S+\s+\[[^\]]+\]\s+"([A-Z]{1,16})\s+(\S+)\s+\S+"\s+(\d{1,3})\s+(\d+|-)\s+"[^"]*"\s+"([^"]*)"`,
+)
+
 // NginxConfig holds optional configuration for NginxParser.
 //
 // # Adding a custom log format
@@ -70,7 +77,8 @@ func NewNginxParser(logger *slog.Logger, cfg NginxConfig) *NginxParser {
 // Matches reports whether this parser handles the given collector source ID.
 func (p *NginxParser) Matches(source string) bool {
 	return source == "journald:nginx" ||
-		strings.Contains(source, "/nginx/")
+		strings.Contains(source, "/nginx/") ||
+		strings.HasPrefix(source, "nginx:")
 }
 
 // Parse converts a single raw log line into zero or more http_request Events.
@@ -90,6 +98,17 @@ func (p *NginxParser) Parse(line sdk.RawLine) ([]sdk.Event, error) {
 		return nil, nil
 	}
 
+	// Unwrap Docker json-file log format: {"log":"actual line\n","stream":"...","time":"..."}
+	if len(raw) > 0 && raw[0] == '{' {
+		if inner := extractDockerLogField(raw); inner != "" {
+			raw = strings.TrimRight(inner, "\r\n")
+		}
+	}
+
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
 	var (
 		ev sdk.Event
 		ok bool
@@ -99,6 +118,9 @@ func (p *NginxParser) Parse(line sdk.RawLine) ([]sdk.Event, error) {
 		ev, ok = p.parseJSON(raw, line.At, line.Source)
 	} else {
 		ev, ok = p.parseCombined(raw, line.At, line.Source)
+		if !ok {
+			ev, ok = p.parseVhostCombined(raw, line.At, line.Source)
+		}
 		if !ok {
 			ev, ok = p.parseCustom(raw, line.At, line.Source)
 		}
@@ -175,6 +197,55 @@ func (p *NginxParser) parseJSON(raw string, at time.Time, origin string) (sdk.Ev
 		Fields:   nginxFields(method, path, status, bytesSent, ua),
 		Origin:   origin,
 	}, true
+}
+
+// parseVhostCombined handles the nginx-proxy/jwilder vhost-prefixed combined format:
+//
+//	$host $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+func (p *NginxParser) parseVhostCombined(raw string, at time.Time, origin string) (sdk.Event, bool) {
+	m := reNginxVhostCombined.FindStringSubmatch(raw)
+	if m == nil {
+		return sdk.Event{}, false
+	}
+	// m[1]=remote_addr m[2]=method m[3]=path m[4]=status m[5]=bytes m[6]=ua
+	ip, err := parseIP(m[1])
+	if err != nil {
+		p.logger.Debug("nginx: invalid IP in vhost combined line",
+			slog.String("raw", redactForLog(m[1])),
+		)
+		return sdk.Event{}, false
+	}
+	return sdk.Event{
+		Time:     at,
+		SourceIP: ip,
+		Kind:     "http_request",
+		Fields:   nginxFields(m[2], m[3], m[4], m[5], m[6]),
+		Origin:   origin,
+	}, true
+}
+
+// extractDockerLogField returns the value of the "log" key if raw is a Docker
+// json-file log entry ({"log":"...","stream":"..."}). Returns "" otherwise.
+// This is a separate function (not parseJSON) because Docker's "log" value is
+// the raw log line, not nginx JSON output.
+func extractDockerLogField(raw string) string {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return ""
+	}
+	logVal, ok := obj["log"]
+	if !ok {
+		return ""
+	}
+	// Require "stream" key to distinguish Docker JSON from nginx JSON log format.
+	if _, hasStream := obj["stream"]; !hasStream {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(logVal, &s); err != nil {
+		return ""
+	}
+	return s
 }
 
 // parseCustom tries each configured custom-format regex in order.

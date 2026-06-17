@@ -47,7 +47,8 @@ func (p *SSHParser) Matches(source string) bool {
 	return source == "journald:sshd" ||
 		source == "file:/var/log/auth.log" ||
 		strings.HasSuffix(source, "auth.log") ||
-		strings.HasSuffix(source, "/secure")
+		strings.HasSuffix(source, "/secure") ||
+		strings.HasPrefix(source, "ssh:")
 }
 
 // Parse converts a single raw log line into zero or more Events.

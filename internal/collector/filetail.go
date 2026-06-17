@@ -35,6 +35,10 @@ type FileTailCollector struct {
 	Path string
 	// Logger receives debug/warn messages; if nil a no-op logger is used.
 	Logger *slog.Logger
+	// SourceOverride, when non-empty, replaces "file:<Path>" as the Source
+	// field in emitted RawLines. Set by buildCollectors when the config has
+	// a 'parser' field, so parser Matches() can route by prefix (e.g. "nginx:<path>").
+	SourceOverride string
 }
 
 // Run starts tailing the file and writes sdk.RawLine values to out until ctx
@@ -87,6 +91,9 @@ func (c *FileTailCollector) Run(ctx context.Context, out chan<- sdk.RawLine) err
 	_ = dirWd
 
 	source := "file:" + c.Path
+	if c.SourceOverride != "" {
+		source = c.SourceOverride
+	}
 	buf := make([]byte, 0, 4096)      // partial-line accumulator
 	ibuf := make([]byte, 4096+256*16) // inotify read buffer (multiple events)
 

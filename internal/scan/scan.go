@@ -419,6 +419,12 @@ func (sc *Scanner) resolveLogSource(ctx context.Context, l *Listener) string {
 			} else {
 				l.ContainerName = info.Name
 				l.ContainerImage = info.Image
+				// When the container name is known, return "docker:<name>" which
+				// matches the DockerCollector source format and signals to the user
+				// that "kind: docker" with "container: <name>" is the right config.
+				if info.Name != "" {
+					return "docker:" + info.Name
+				}
 				switch info.LogDriver {
 				case "json-file":
 					lp := info.LogPath

@@ -67,9 +67,14 @@ type LogConfig struct {
 
 // CollectorCfg configures a single log collector.
 type CollectorCfg struct {
-	Kind string `yaml:"kind"` // "file" | "journald"
-	Path string `yaml:"path"` // required for kind: file
-	Unit string `yaml:"unit"` // required for kind: journald
+	Kind      string `yaml:"kind"`      // "file" | "journald" | "docker"
+	Path      string `yaml:"path"`      // required for kind: file
+	Unit      string `yaml:"unit"`      // required for kind: journald
+	Container string `yaml:"container"` // required for kind: docker (name, short ID, or full ID)
+	// Parser, when set, forces parser selection by prefixing the source ID
+	// (e.g. parser: nginx → source becomes "nginx:<path-or-container>").
+	// Accepted values: "nginx", "ssh".
+	Parser string `yaml:"parser"`
 }
 
 // EnforceCfg configures local enforcement backends.
@@ -143,6 +148,11 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+var validParserNames = map[string]bool{
+	"nginx": true,
+	"ssh":   true,
+}
+
 func validateCollector(col CollectorCfg, idx int) error {
 	switch col.Kind {
 	case "file":
@@ -153,10 +163,17 @@ func validateCollector(col CollectorCfg, idx int) error {
 		if col.Unit == "" {
 			return fmt.Errorf("collectors[%d]: kind 'journald' requires 'unit'", idx)
 		}
+	case "docker":
+		if col.Container == "" {
+			return fmt.Errorf("collectors[%d]: kind 'docker' requires 'container'", idx)
+		}
 	case "":
 		return fmt.Errorf("collectors[%d]: 'kind' is required", idx)
 	default:
-		return fmt.Errorf("collectors[%d]: invalid kind %q (must be file|journald)", idx, col.Kind)
+		return fmt.Errorf("collectors[%d]: invalid kind %q (must be file|journald|docker)", idx, col.Kind)
+	}
+	if col.Parser != "" && !validParserNames[col.Parser] {
+		return fmt.Errorf("collectors[%d]: invalid parser %q (must be nginx|ssh)", idx, col.Parser)
 	}
 	return nil
 }

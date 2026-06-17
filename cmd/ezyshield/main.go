@@ -2,7 +2,10 @@
 // It is part of the `ezy` tool family: `ezyshield <verb>` == `ezy shield <verb>`.
 package main
 
-import "os"
+import (
+	"fmt"
+	"os"
+)
 
 // Injected via -ldflags at build time; see Makefile.
 var (
@@ -13,6 +16,7 @@ var (
 
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
