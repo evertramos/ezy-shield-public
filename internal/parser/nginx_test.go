@@ -138,8 +138,11 @@ func TestNginxParser_Matches(t *testing.T) {
 		{"file:/var/log/nginx/access.log", true},
 		{"file:/var/log/nginx/error.log", true},
 		{"file:/etc/nginx/custom.log", true},
+		{"nginx:proxy-web-auto", true},            // docker collector with parser: nginx
+		{"nginx:/var/log/custom/proxy.log", true}, // file collector with parser: nginx
 		{"file:/var/log/auth.log", false},
 		{"journald:sshd", false},
+		{"ssh:mycontainer", false},
 		{"", false},
 	}
 	for _, tc := range cases {
@@ -147,6 +150,130 @@ func TestNginxParser_Matches(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("Matches(%q) = %v, want %v", tc.source, got, tc.want)
 		}
+	}
+}
+
+// TestNginxParser_GoldenVhostCombined tests parsing of nginx-proxy/jwilder
+// vhost-prefixed combined format ($host $remote_addr - ...).
+func TestNginxParser_GoldenVhostCombined(t *testing.T) {
+	runNginxGoldenTest(t,
+		"../../fixtures/nginx/vhost.log",
+		"../../fixtures/nginx/vhost.log.golden.json",
+		"nginx:proxy-web-auto",
+		parser.NginxConfig{},
+	)
+}
+
+// TestNginxParser_GoldenDockerJSON tests automatic unwrapping of Docker
+// json-file log wrappers before parsing the inner nginx log line.
+func TestNginxParser_GoldenDockerJSON(t *testing.T) {
+	runNginxGoldenTest(t,
+		"../../fixtures/nginx/docker_json.log",
+		"../../fixtures/nginx/docker_json.log.golden.json",
+		"nginx:proxy-web-auto",
+		parser.NginxConfig{},
+	)
+}
+
+// TestNginxParser_VhostCombinedEdgeCases covers edge cases for the vhost format.
+func TestNginxParser_VhostCombinedEdgeCases(t *testing.T) {
+	p := parser.NewNginxParser(discardLogger(), parser.NginxConfig{})
+
+	cases := []struct {
+		name      string
+		line      string
+		wantCount int
+		wantIP    string
+	}{
+		{
+			name:      "valid vhost combined IPv4",
+			line:      `example.com 192.0.2.30 - - [15/Jan/2025:10:00:01 +0000] "GET / HTTP/1.1" 200 1234 "-" "Mozilla/5.0"`,
+			wantCount: 1,
+			wantIP:    "192.0.2.30",
+		},
+		{
+			name:      "valid vhost combined IPv6",
+			line:      `example.com 2001:db8::5 - - [15/Jan/2025:10:00:01 +0000] "GET / HTTP/1.1" 200 0 "-" "test"`,
+			wantCount: 1,
+			wantIP:    "2001:db8::5",
+		},
+		{
+			name:      "invalid IP in second field",
+			line:      `example.com not-an-ip - - [15/Jan/2025:10:00:01 +0000] "GET / HTTP/1.1" 200 0 "-" "test"`,
+			wantCount: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, err := p.Parse(sdk.RawLine{
+				Source: "nginx:proxy-web",
+				Line:   []byte(tc.line),
+				At:     time.Now(),
+			})
+			if err != nil {
+				t.Fatalf("Parse error: %v", err)
+			}
+			if len(evs) != tc.wantCount {
+				t.Fatalf("event count: got %d, want %d", len(evs), tc.wantCount)
+			}
+			if tc.wantCount > 0 && tc.wantIP != "" {
+				if evs[0].SourceIP.String() != tc.wantIP {
+					t.Errorf("SourceIP: got %q, want %q", evs[0].SourceIP, tc.wantIP)
+				}
+			}
+		})
+	}
+}
+
+// TestNginxParser_DockerJSONUnwrap verifies that Docker json-file log lines are
+// unwrapped before parsing, and that non-Docker JSON lines are handled correctly.
+func TestNginxParser_DockerJSONUnwrap(t *testing.T) {
+	p := parser.NewNginxParser(discardLogger(), parser.NginxConfig{})
+
+	cases := []struct {
+		name      string
+		line      string
+		wantCount int
+		wantIP    string
+	}{
+		{
+			name:      "docker json wrapper unwrapped",
+			line:      `{"log":"192.0.2.50 - - [15/Jan/2025:10:00:01 +0000] \"GET / HTTP/1.1\" 200 1234 \"-\" \"curl\"\n","stream":"stdout","time":"2025-01-15T10:00:01Z"}`,
+			wantCount: 1,
+			wantIP:    "192.0.2.50",
+		},
+		{
+			name:      "plain nginx JSON (not docker wrapper) still parsed",
+			line:      `{"remote_addr":"192.0.2.51","request":"GET /api HTTP/1.1","status":"200","body_bytes_sent":"0","http_user_agent":"go-test"}`,
+			wantCount: 1,
+			wantIP:    "192.0.2.51",
+		},
+		{
+			name:      "docker wrapper with nginx JSON inner content",
+			line:      `{"log":"{\"remote_addr\":\"192.0.2.52\",\"request\":\"GET /json HTTP/1.1\",\"status\":\"200\",\"body_bytes_sent\":\"0\",\"http_user_agent\":\"ua\"}\n","stream":"stdout","time":"2025-01-15T10:00:01Z"}`,
+			wantCount: 1,
+			wantIP:    "192.0.2.52",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, err := p.Parse(sdk.RawLine{
+				Source: "nginx:my-proxy",
+				Line:   []byte(tc.line),
+				At:     time.Now(),
+			})
+			if err != nil {
+				t.Fatalf("Parse error: %v", err)
+			}
+			if len(evs) != tc.wantCount {
+				t.Fatalf("event count: got %d, want %d (line: %s)", len(evs), tc.wantCount, tc.name)
+			}
+			if tc.wantCount > 0 && tc.wantIP != "" {
+				if evs[0].SourceIP.String() != tc.wantIP {
+					t.Errorf("SourceIP: got %q, want %q", evs[0].SourceIP, tc.wantIP)
+				}
+			}
+		})
 	}
 }
 

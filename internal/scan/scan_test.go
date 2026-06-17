@@ -219,8 +219,9 @@ func TestScan_DockerInspect(t *testing.T) {
 	if http.ContainerName != "my-nginx" {
 		t.Errorf("ContainerName: want my-nginx, got %s", http.ContainerName)
 	}
-	if !strings.HasSuffix(http.LogSource, "-json.log") {
-		t.Errorf("LogSource: want json.log suffix, got %s", http.LogSource)
+	// LogSource now uses "docker:<name>" format to hint the kind: docker config.
+	if http.LogSource != "docker:my-nginx" {
+		t.Errorf("LogSource: want docker:my-nginx, got %s", http.LogSource)
 	}
 }
 

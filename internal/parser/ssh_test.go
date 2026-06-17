@@ -117,8 +117,11 @@ func TestSSHParser_Matches(t *testing.T) {
 		{"file:/var/log/auth.log", true},
 		{"file:/var/log/secure", true},
 		{"file:/etc/auth.log", true},
+		{"ssh:my-sshd-container", true}, // docker collector with parser: ssh
+		{"ssh:/custom/auth.log", true},  // file collector with parser: ssh
 		{"file:/var/log/nginx/access.log", false},
 		{"journald:nginx", false},
+		{"nginx:mycontainer", false},
 		{"", false},
 	}
 	for _, tc := range cases {

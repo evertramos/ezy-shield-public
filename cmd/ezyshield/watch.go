@@ -18,6 +18,15 @@ import (
 	"github.com/evertramos/ezy-shield/pkg/sdk"
 )
 
+// sourceID builds the RawLine source for a file collector when the parser field
+// overrides automatic parser routing (e.g. parser: nginx → "nginx:<path>").
+func sourceID(parserName, path string) string {
+	if parserName == "" {
+		return ""
+	}
+	return parserName + ":" + path
+}
+
 func newWatchCmd() *cobra.Command {
 	var (
 		configPath string
@@ -81,7 +90,18 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 	}
 	defer db.Close() //nolint:errcheck
 
-	logger := slog.Default()
+	// Configure structured logging level from config.
+	logLevel := slog.LevelInfo
+	switch cfg.Log.Level {
+	case "debug":
+		logLevel = slog.LevelDebug
+	case "warn":
+		logLevel = slog.LevelWarn
+	case "error":
+		logLevel = slog.LevelError
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel}))
+	slog.SetDefault(logger)
 
 	parsers := []sdk.Parser{
 		parser.NewSSHParser(logger),
@@ -133,13 +153,20 @@ func buildCollectors(cfg *config.Config, logger *slog.Logger) []sdk.Collector {
 		switch c.Kind {
 		case "file":
 			cols = append(cols, &collector.FileTailCollector{
-				Path:   c.Path,
-				Logger: logger,
+				Path:           c.Path,
+				Logger:         logger,
+				SourceOverride: sourceID(c.Parser, c.Path),
 			})
 		case "journald":
 			cols = append(cols, &collector.JournaldCollector{
 				Unit:   c.Unit,
 				Logger: logger,
+			})
+		case "docker":
+			cols = append(cols, &collector.DockerCollector{
+				Container: c.Container,
+				Parser:    c.Parser,
+				Logger:    logger,
 			})
 		}
 	}
