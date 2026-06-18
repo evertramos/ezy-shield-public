@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/evertramos/ezy-shield/internal/ai"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/parser"
@@ -378,5 +379,124 @@ func TestEndToEnd_Armed_EnforcerBanCalled(t *testing.T) {
 	}
 	if enf.BanCount() == 0 {
 		t.Error("enforcer: expected Ban() to be called at least once, got 0")
+	}
+}
+
+// fakeAIProvider records Analyze calls and returns a configurable verdict.
+type fakeAIProvider struct {
+	mu       sync.Mutex
+	calls    int
+	verdicts []sdk.Verdict
+}
+
+func (f *fakeAIProvider) Name() string { return "fake-ai" }
+func (f *fakeAIProvider) Analyze(_ context.Context, batch []sdk.Aggregate, _ sdk.TokenBudget) ([]sdk.Verdict, sdk.Usage, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if len(batch) == 0 {
+		return nil, sdk.Usage{}, nil
+	}
+	out := make([]sdk.Verdict, len(f.verdicts))
+	copy(out, f.verdicts)
+	// Stamp each verdict with the IP from the first aggregate.
+	for i := range out {
+		out[i].IP = batch[0].IP
+	}
+	return out, sdk.Usage{InputTokens: 10, OutputTokens: 5}, nil
+}
+func (f *fakeAIProvider) CallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// fakeBudgetStore satisfies ai.BudgetStore without a real database.
+type fakeBudgetStore struct{}
+
+func (f *fakeBudgetStore) RecordUsage(_ context.Context, _ string, _ sdk.Usage) error {
+	return nil
+}
+func (f *fakeBudgetStore) TodayUsage(_ context.Context, _ string) (sdk.Usage, error) {
+	return sdk.Usage{}, nil
+}
+
+// TestEndToEnd_AI_CalledForAmbiguousScore verifies that the AI provider is
+// consulted when rules return a score inside the configured ambiguous band.
+func TestEndToEnd_AI_CalledForAmbiguousScore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	db, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Observe threshold set low so the rule scores reach the ambiguous band.
+	// Ban threshold set high so rules alone never trigger a ban.
+	policy := &config.Policy{
+		Armed:            false,
+		BanThreshold:     90, // rules won't reach this
+		ObserveThreshold: 10,
+		MaxBansPerMinute: config.DefaultMaxBansPerMinute,
+		Strikes:          config.DefaultStrikes,
+	}
+
+	// The ssh_bruteforce rule fires at ≥5 failures and scores ~80 (above our
+	// ambiguous band [30,75]). We need a score between 30 and 75 to trigger AI.
+	// Use the observe band (score ≥ 10, < 90) with a low ban threshold override:
+	// Actually, set aiLo/aiHi wide enough to include the rule's score.
+	// The simplest way: configure the band to include the rule score (80).
+	aiLo, aiHi := 30, 95
+
+	fakeAI := &fakeAIProvider{
+		verdicts: []sdk.Verdict{
+			{Score: 85, Category: "bruteforce", Confidence: 0.9, Reason: "ai says ban", Source: "fake-ai"},
+		},
+	}
+
+	budget := ai.NewBudget("fake-ai", 0, &fakeBudgetStore{}) // 0 = unlimited
+	cache := ai.NewCache(time.Minute)
+
+	attacker := netip.MustParseAddr("198.51.100.55")
+	fc := &fakeCollector{lines: bruteforceLines(attacker, 6)}
+	actionsCh := make(chan sdk.Action, 32)
+
+	d, err := New(Config{
+		Cfg: &config.Config{
+			AI: &config.AICfg{
+				AmbiguousBand: [2]int{aiLo, aiHi},
+			},
+		},
+		Policy:     policy,
+		Store:      db,
+		Parsers:    []sdk.Parser{parser.NewSSHParser(slog.Default())},
+		Collectors: []sdk.Collector{fc},
+		AIProvider: fakeAI,
+		AIBudget:   budget,
+		AICache:    cache,
+		SocketPath: "",
+		MaxIPs:     100,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.SetActionsSink(actionsCh)
+
+	daemonDone := make(chan error, 1)
+	go func() { daemonDone <- d.Run(ctx) }()
+
+	select {
+	case <-actionsCh:
+	case <-ctx.Done():
+		t.Fatal("timeout: no action received within deadline")
+	}
+
+	cancel()
+	<-daemonDone
+
+	if fakeAI.CallCount() == 0 {
+		t.Error("AI provider Analyze was not called for ambiguous-band score")
 	}
 }

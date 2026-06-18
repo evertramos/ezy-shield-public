@@ -9,10 +9,12 @@ import (
 	"os/signal"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/evertramos/ezy-shield/internal/aggregate"
+	"github.com/evertramos/ezy-shield/internal/ai"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/decision"
 	"github.com/evertramos/ezy-shield/internal/notify"
@@ -53,6 +55,9 @@ type Config struct {
 	Collectors []sdk.Collector
 	Enforcer   sdk.Enforcer       // nil = no local enforcement
 	Notifier   *notify.Dispatcher // nil = no notifications
+	AIProvider sdk.AIProvider     // nil = no AI analysis
+	AIBudget   *ai.Budget         // nil = no budget tracking
+	AICache    *ai.Cache          // nil = no verdict caching
 	SocketPath string             // defaults to DefaultSocketPath
 	Version    string
 	MaxIPs     int // LRU cap; 0 = DefaultMaxIPs
@@ -73,6 +78,13 @@ type Daemon struct {
 	collectors []sdk.Collector
 	enforcer   sdk.Enforcer
 	notifier   *notify.Dispatcher
+
+	// AI optional components; all three must be non-nil to enable AI analysis.
+	aiProvider     sdk.AIProvider
+	aiBudget       *ai.Budget
+	aiCache        *ai.Cache
+	aiLo, aiHi     int         // ambiguous band: lo <= score <= hi triggers AI
+	aiBudgetWarned atomic.Bool // guards the single "budget exceeded" WARN
 
 	socketPath string
 	startTime  time.Time
@@ -123,7 +135,7 @@ func New(dcfg Config) (*Daemon, error) {
 		socketPath = DefaultSocketPath
 	}
 
-	return &Daemon{
+	d := &Daemon{
 		cfg:        dcfg.Cfg,
 		policy:     dcfg.Policy,
 		store:      dcfg.Store,
@@ -134,10 +146,20 @@ func New(dcfg Config) (*Daemon, error) {
 		collectors: dcfg.Collectors,
 		enforcer:   dcfg.Enforcer,
 		notifier:   dcfg.Notifier,
+		aiProvider: dcfg.AIProvider,
+		aiBudget:   dcfg.AIBudget,
+		aiCache:    dcfg.AICache,
 		socketPath: socketPath,
 		version:    dcfg.Version,
 		startTime:  time.Now(),
-	}, nil
+	}
+
+	if dcfg.Cfg != nil && dcfg.Cfg.AI != nil {
+		d.aiLo = dcfg.Cfg.AI.AmbiguousBand[0]
+		d.aiHi = dcfg.Cfg.AI.AmbiguousBand[1]
+	}
+
+	return d, nil
 }
 
 // SetActionsSink sets a channel that receives every pipeline Action.
@@ -297,6 +319,8 @@ func (d *Daemon) processRaw(ctx context.Context, raw sdk.RawLine) {
 			continue
 		}
 
+		verdicts = d.maybeConsultAI(ctx, ev.SourceIP, verdicts)
+
 		// Runtime allowlist (added via 'allow' command) is checked before decision.
 		if d.isRuntimeAllowlisted(ev.SourceIP) {
 			slog.DebugContext(ctx, "daemon: runtime-allowlisted — skipping", "ip", ev.SourceIP)
@@ -317,6 +341,91 @@ func (d *Daemon) processRaw(ctx context.Context, raw sdk.RawLine) {
 
 		d.dispatch(ctx, action)
 	}
+}
+
+// maybeConsultAI checks if the highest-scoring verdict falls in the configured
+// ambiguous band; if so it calls the AI provider (with budget and cache checks)
+// and appends AI verdicts to the slice.  Returns verdicts unchanged when AI is
+// disabled, the band is unconfigured, or the score is outside the band.
+func (d *Daemon) maybeConsultAI(ctx context.Context, ip netip.Addr, verdicts []sdk.Verdict) []sdk.Verdict {
+	if d.aiProvider == nil || d.aiBudget == nil || d.aiCache == nil {
+		return verdicts
+	}
+	if d.aiLo >= d.aiHi {
+		return verdicts
+	}
+
+	highScore := 0
+	for _, v := range verdicts {
+		if v.Score > highScore {
+			highScore = v.Score
+		}
+	}
+	if highScore < d.aiLo || highScore > d.aiHi {
+		return verdicts
+	}
+
+	// Budget check — skip and warn once if daily limit is exhausted.
+	exceeded, err := d.aiBudget.Exceeded(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "daemon: ai budget check failed", "err", err)
+		return verdicts
+	}
+	if exceeded {
+		if d.aiBudgetWarned.CompareAndSwap(false, true) {
+			slog.WarnContext(ctx, "daemon: AI daily token budget exceeded; switching to rules-only")
+		}
+		return verdicts
+	}
+
+	// Collect aggregates for all windows.
+	now := time.Now()
+	windows := d.agg.Windows()
+	aggs := make([]sdk.Aggregate, 0, len(windows))
+	for _, w := range windows {
+		aggs = append(aggs, d.agg.Aggregate(ip, w, now))
+	}
+
+	// Cache check — keyed on first (shortest) window aggregate behavior signature.
+	if len(aggs) > 0 {
+		if cached := d.aiCache.Get(aggs[0]); cached != nil {
+			slog.DebugContext(ctx, "daemon: ai cache hit", "ip", ip)
+			return append(verdicts, cached...)
+		}
+	}
+
+	// Fetch current budget for prompt style hint.
+	budget, err := d.aiBudget.Current(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "daemon: ai budget query failed", "err", err)
+		return verdicts
+	}
+
+	aiVerdicts, usage, err := d.aiProvider.Analyze(ctx, aggs, budget)
+	if err != nil {
+		slog.WarnContext(ctx, "daemon: ai analyze failed", "ip", ip, "err", err)
+		return verdicts
+	}
+
+	slog.InfoContext(ctx, "daemon: ai analyzed",
+		"ip", ip,
+		"input_tokens", usage.InputTokens,
+		"output_tokens", usage.OutputTokens,
+		"cost_usd", usage.CostUSD,
+	)
+
+	if budgetExceeded, err := d.aiBudget.Consume(ctx, usage); err != nil {
+		slog.WarnContext(ctx, "daemon: ai budget consume failed", "err", err)
+	} else if budgetExceeded {
+		slog.WarnContext(ctx, "daemon: AI daily token budget now exhausted")
+		d.aiBudgetWarned.Store(true)
+	}
+
+	if len(aggs) > 0 && len(aiVerdicts) > 0 {
+		d.aiCache.Set(aggs[0], aiVerdicts)
+	}
+
+	return append(verdicts, aiVerdicts...)
 }
 
 // parse returns Events from raw using the first matching parser.

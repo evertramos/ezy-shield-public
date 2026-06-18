@@ -96,6 +96,7 @@ type AICfg struct {
 	APIKey           SecretRef `yaml:"api_key"`
 	AmbiguousBand    [2]int    `yaml:"ambiguous_band"`
 	TokenBudgetDaily int       `yaml:"token_budget_daily"`
+	CacheTTL         Duration  `yaml:"cache_ttl"`
 }
 
 // LoadConfig reads and strictly validates the config.yaml at path.
