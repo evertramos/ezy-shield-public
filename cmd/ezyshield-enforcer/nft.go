@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -85,13 +86,25 @@ func nftAdd(ctx context.Context, run nftRunner, ip string, ttlSec int64) error {
 }
 
 // nftDel removes ip from the appropriate set.
+// If nftables reports the element is already gone ("not found in set" or
+// "No such file or directory"), the delete is treated as success: the element
+// is absent either way. This covers the race where nft auto-expires a timed
+// element before the daemon calls Sync/Unban (issue #38).
 func nftDel(ctx context.Context, run nftRunner, ip string) error {
 	set, err := setForIP(ip)
 	if err != nil {
 		return err
 	}
 	script := fmt.Sprintf("delete element %s %s { %s }\n", nftTable, set, ip)
-	return run(ctx, []byte(script))
+	if err := run(ctx, []byte(script)); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "not found in set") || strings.Contains(msg, "No such file or directory") {
+			slog.Debug("nftDel: element already absent, ignoring", "ip", ip, "err", err)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // nftFlush clears both blocked sets.

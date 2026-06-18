@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -389,6 +390,32 @@ func TestParseSetElements_Empty(t *testing.T) {
 	got := parseSetElements(out)
 	if len(got) != 0 {
 		t.Errorf("expected empty, got %v", got)
+	}
+}
+
+// ── nftDel "not found" idempotency (issue #38) ───────────────────────────────
+
+func TestNftDel_NotFoundInSet_Ignored(t *testing.T) {
+	for _, errMsg := range []string{
+		"Error: interval not found in set\ndelete element inet ezyshield blocked { 1.2.3.4 }",
+		"nft -f: exit status 1\nError: No such file or directory; did you mean table 'ezyshield' in family inet?",
+	} {
+		captured := errMsg
+		run := func(_ context.Context, _ []byte) error {
+			return fmt.Errorf("%s", captured)
+		}
+		if err := nftDel(context.Background(), run, "1.2.3.4"); err != nil {
+			t.Errorf("expected nil for %q, got: %v", errMsg, err)
+		}
+	}
+}
+
+func TestNftDel_OtherError_Propagated(t *testing.T) {
+	run := func(_ context.Context, _ []byte) error {
+		return fmt.Errorf("nft -f: exit status 1\npermission denied")
+	}
+	if err := nftDel(context.Background(), run, "1.2.3.4"); err == nil {
+		t.Error("expected error to propagate, got nil")
 	}
 }
 
