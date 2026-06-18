@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/evertramos/ezy-shield/internal/ai"
 	"github.com/evertramos/ezy-shield/internal/collector"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/daemon"
@@ -142,6 +143,31 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		}
 	}
 
+	var (
+		aiProvider sdk.AIProvider
+		aiBudget   *ai.Budget
+		aiCache    *ai.Cache
+	)
+	if cfg.AI != nil && cfg.AI.APIKey.IsSet() {
+		allowlist := parseAllowlist(policy)
+		maxTTL := time.Duration(0)
+		if len(policy.Strikes) > 0 {
+			maxTTL = policy.Strikes[len(policy.Strikes)-1].TTL.AsDuration()
+		}
+		prov, err := ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
+		if err != nil {
+			slog.Warn("watch: AI provider unavailable; continuing without AI", "err", err)
+		} else {
+			cacheTTL := cfg.AI.CacheTTL.AsDuration()
+			if cacheTTL == 0 {
+				cacheTTL = 15 * time.Minute
+			}
+			aiProvider = prov
+			aiBudget = ai.NewBudget(prov.Name(), cfg.AI.TokenBudgetDaily, db)
+			aiCache = ai.NewCache(cacheTTL)
+		}
+	}
+
 	d, err := daemon.New(daemon.Config{
 		Cfg:        cfg,
 		Policy:     policy,
@@ -150,6 +176,9 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		Collectors: collectors,
 		Enforcer:   enf,
 		Notifier:   disp,
+		AIProvider: aiProvider,
+		AIBudget:   aiBudget,
+		AICache:    aiCache,
 		SocketPath: socketPath,
 		Version:    version,
 	})
