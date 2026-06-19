@@ -410,6 +410,143 @@ func TestLoadPolicy_InvalidAdminCIDR(t *testing.T) {
 	wantErr(t, err, "admin_cidrs[0]")
 }
 
+func TestLoadPolicy_BlockCountries(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		wantLen int
+	}{
+		{
+			name:    "valid two-letter codes",
+			yaml:    "block_countries:\n  - CN\n  - RU\n  - KP\n",
+			wantLen: 3,
+		},
+		{
+			name:    "invalid: single letter",
+			yaml:    "block_countries:\n  - X\n",
+			wantErr: "block_countries[0]",
+		},
+		{
+			name:    "invalid: three letters",
+			yaml:    "block_countries:\n  - USA\n",
+			wantErr: "block_countries[0]",
+		},
+		{
+			name:    "empty list is valid",
+			yaml:    "block_countries: []\n",
+			wantLen: 0,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := LoadPolicyReader(strings.NewReader(tc.yaml), "test")
+			if tc.wantErr != "" {
+				wantErr(t, err, tc.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(p.BlockCountries) != tc.wantLen {
+				t.Errorf("BlockCountries len = %d, want %d", len(p.BlockCountries), tc.wantLen)
+			}
+		})
+	}
+}
+
+func TestLoadPolicy_BlockASNs(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+		wantLen int
+	}{
+		{
+			name:    "valid AS numbers",
+			yaml:    "block_asns:\n  - AS16276\n  - AS14061\n",
+			wantLen: 2,
+		},
+		{
+			name:    "invalid: no AS prefix",
+			yaml:    "block_asns:\n  - 16276\n",
+			wantErr: "block_asns[0]",
+		},
+		{
+			name:    "invalid: AS only no number",
+			yaml:    "block_asns:\n  - AS\n",
+			wantErr: "block_asns[0]",
+		},
+		{
+			name:    "invalid: AS with non-digit",
+			yaml:    "block_asns:\n  - AS123X\n",
+			wantErr: "block_asns[0]",
+		},
+		{
+			name:    "empty list is valid",
+			yaml:    "block_asns: []\n",
+			wantLen: 0,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := LoadPolicyReader(strings.NewReader(tc.yaml), "test")
+			if tc.wantErr != "" {
+				wantErr(t, err, tc.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(p.BlockASNs) != tc.wantLen {
+				t.Errorf("BlockASNs len = %d, want %d", len(p.BlockASNs), tc.wantLen)
+			}
+		})
+	}
+}
+
+func TestParseASN(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		input   string
+		want    uint32
+		wantErr bool
+	}{
+		{"AS0", 0, false},
+		{"AS16276", 16276, false},
+		{"AS4294967295", 4294967295, false},
+		{"as16276", 16276, false}, // lowercase
+		{"16276", 0, true},        // missing AS prefix
+		{"AS", 0, true},           // no number
+		{"AS12X", 0, true},        // non-digit
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseASN(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseASN(%q): expected error, got nil", tc.input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseASN(%q): unexpected error: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseASN(%q) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadPolicy_ValidAllowlistIPv4(t *testing.T) {
 	t.Parallel()
 	yaml := "allowlist:\n  - 1.2.3.4\n  - 10.0.0.0/8\n"
