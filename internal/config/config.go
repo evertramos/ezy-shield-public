@@ -19,6 +19,23 @@ type Config struct {
 	Enforce    *EnforceCfg    `yaml:"enforce"`
 	AI         *AICfg         `yaml:"ai"`
 	Notify     *NotifyCfg     `yaml:"notify"`
+	Enrich     *EnrichCfg     `yaml:"enrich"`
+}
+
+// EnrichCfg configures GeoIP/ASN enrichment via MaxMind MMDB databases.
+// LicenseKey must be an "env:VARNAME" reference when auto_update is true;
+// inline values are rejected at load time.
+type EnrichCfg struct {
+	// DBPath is the filesystem path to GeoLite2-Country.mmdb.
+	DBPath string `yaml:"db_path"`
+	// ASNPath is the filesystem path to GeoLite2-ASN.mmdb.
+	ASNPath string `yaml:"asn_path"`
+	// AutoUpdate enables weekly download of fresh MMDB files from MaxMind.
+	// Requires license_key to be set.
+	AutoUpdate bool `yaml:"auto_update"`
+	// LicenseKey is the MaxMind account license key used for GeoLite2 downloads.
+	// Must be an "env:VARNAME" reference; inline values are rejected.
+	LicenseKey SecretRef `yaml:"license_key"`
 }
 
 // NotifyCfg configures notification channels.
@@ -216,6 +233,18 @@ func (c *Config) Validate() error {
 		if err := validateAI(c.AI); err != nil {
 			return fmt.Errorf("ai: %w", err)
 		}
+	}
+	if c.Enrich != nil {
+		if err := validateEnrich(c.Enrich); err != nil {
+			return fmt.Errorf("enrich: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateEnrich(e *EnrichCfg) error {
+	if e.AutoUpdate && !e.LicenseKey.IsSet() {
+		return fmt.Errorf("'license_key' is required when auto_update is true")
 	}
 	return nil
 }

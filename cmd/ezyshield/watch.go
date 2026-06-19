@@ -15,6 +15,7 @@ import (
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/daemon"
 	"github.com/evertramos/ezy-shield/internal/enforce"
+	"github.com/evertramos/ezy-shield/internal/enrich"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/parser"
 	"github.com/evertramos/ezy-shield/internal/store"
@@ -209,6 +210,22 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		}
 	}
 
+	var enricher *enrich.Enricher
+	if cfg.Enrich != nil {
+		dbPath := cfg.Enrich.DBPath
+		asnPath := cfg.Enrich.ASNPath
+		enricher = enrich.New(dbPath, asnPath)
+		if cfg.Enrich.AutoUpdate {
+			licenseKey, keyErr := cfg.Enrich.LicenseKey.Resolve()
+			if keyErr != nil {
+				slog.Warn("watch: enrich license key unavailable; auto-update disabled", "err", keyErr)
+			} else {
+				updater := enrich.NewUpdater(enricher, licenseKey, dbPath, asnPath)
+				go updater.Run(ctx)
+			}
+		}
+	}
+
 	d, err := daemon.New(daemon.Config{
 		Cfg:        cfg,
 		Policy:     policy,
@@ -220,6 +237,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		AIProvider: aiProvider,
 		AIBudget:   aiBudget,
 		AICache:    aiCache,
+		Enricher:   enricher,
 		SocketPath: socketPath,
 		Version:    version,
 	})
