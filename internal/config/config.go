@@ -92,12 +92,14 @@ type NFTablesCfg struct {
 // AICfg holds AI provider settings.
 // APIKey must be an "env:VARNAME" reference; inline values are rejected at load time.
 type AICfg struct {
-	Provider         string    `yaml:"provider"`
-	Model            string    `yaml:"model"`
-	APIKey           SecretRef `yaml:"api_key"`
-	AmbiguousBand    [2]int    `yaml:"ambiguous_band"`
-	TokenBudgetDaily int       `yaml:"token_budget_daily"`
-	CacheTTL         Duration  `yaml:"cache_ttl"`
+	Provider string    `yaml:"provider"`
+	Model    string    `yaml:"model"`
+	APIKey   SecretRef `yaml:"api_key"`
+	// Endpoint is the base URL for the AI provider; used by ollama (default http://localhost:11434).
+	Endpoint         string   `yaml:"endpoint"`
+	AmbiguousBand    [2]int   `yaml:"ambiguous_band"`
+	TokenBudgetDaily int      `yaml:"token_budget_daily"`
+	CacheTTL         Duration `yaml:"cache_ttl"`
 }
 
 // LoadConfig reads and strictly validates the config.yaml at path.

@@ -148,7 +148,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		aiBudget   *ai.Budget
 		aiCache    *ai.Cache
 	)
-	if cfg.AI != nil && cfg.AI.APIKey.IsSet() {
+	if cfg.AI != nil && (cfg.AI.APIKey.IsSet() || cfg.AI.Provider == "ollama") {
 		allowlist := parseAllowlist(policy)
 		maxTTL := time.Duration(0)
 		if len(policy.Strikes) > 0 {
@@ -161,6 +161,8 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		switch cfg.AI.Provider {
 		case "openai":
 			prov, provErr = ai.NewOpenAIProvider(cfg.AI, allowlist, maxTTL, nil)
+		case "ollama":
+			prov, provErr = ai.NewOllamaProvider(cfg.AI, allowlist, maxTTL, nil)
 		default:
 			prov, provErr = ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
 		}
