@@ -50,4 +50,10 @@ type BanEntry struct {
 	TTL    string `json:"ttl"`
 	Strike int    `json:"strike"`
 	Reason string `json:"reason"`
+	// Country is the ISO 3166-1 alpha-2 code from GeoIP enrichment, or "" when
+	// enrichment is not configured.
+	Country string `json:"country,omitempty"`
+	// ASN is the autonomous system number string (e.g. "AS12345"), or "" when
+	// enrichment is not configured.
+	ASN string `json:"asn,omitempty"`
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -46,6 +47,13 @@ type daemonStore interface {
 	Unban(ctx context.Context, ip netip.Addr) error
 }
 
+// geoLookup is the minimal interface consumed from *enrich.Enricher.
+// Using an interface here keeps the concrete type out of the daemon's
+// hot path and allows mock injection in tests.
+type geoLookup interface {
+	Lookup(addr netip.Addr) sdk.Enrichment
+}
+
 // Config carries all pre-built components the daemon wires together.
 // All fields except Policy and Store are optional (nil = feature disabled).
 type Config struct {
@@ -65,6 +73,16 @@ type Config struct {
 	MaxIPs     int // LRU cap; 0 = DefaultMaxIPs
 }
 
+// enricherFrom converts a *enrich.Enricher into the geoLookup interface, or
+// returns nil when enricher is nil. This avoids a non-nil interface holding
+// a nil pointer (which would cause a nil dereference in Lookup calls).
+func enricherFrom(e *enrich.Enricher) geoLookup {
+	if e == nil {
+		return nil
+	}
+	return e
+}
+
 // Daemon wires collectors → parsers → aggregator → rules → decision →
 // enforcer + notifier.  It also serves the unix-socket control API.
 type Daemon struct {
@@ -80,7 +98,7 @@ type Daemon struct {
 	collectors []sdk.Collector
 	enforcer   sdk.Enforcer
 	notifier   *notify.Dispatcher
-	enricher   *enrich.Enricher // nil = enrichment disabled
+	enricher   geoLookup // nil = enrichment disabled; set via enricherFrom()
 
 	// AI optional components; all three must be non-nil to enable AI analysis.
 	aiProvider     sdk.AIProvider
@@ -152,7 +170,7 @@ func New(dcfg Config) (*Daemon, error) {
 		aiProvider: dcfg.AIProvider,
 		aiBudget:   dcfg.AIBudget,
 		aiCache:    dcfg.AICache,
-		enricher:   dcfg.Enricher,
+		enricher:   enricherFrom(dcfg.Enricher),
 		socketPath: socketPath,
 		version:    dcfg.Version,
 		startTime:  time.Now(),
@@ -324,6 +342,7 @@ func (d *Daemon) processRaw(ctx context.Context, raw sdk.RawLine) {
 		}
 
 		verdicts = d.maybeConsultAI(ctx, ev.SourceIP, verdicts)
+		verdicts = d.maybeInjectGeoVerdict(ctx, ev.SourceIP, verdicts)
 
 		// Runtime allowlist (added via 'allow' command) is checked before decision.
 		if d.isRuntimeAllowlisted(ev.SourceIP) {
@@ -434,6 +453,59 @@ func (d *Daemon) maybeConsultAI(ctx context.Context, ip netip.Addr, verdicts []s
 	}
 
 	return append(verdicts, aiVerdicts...)
+}
+
+// maybeInjectGeoVerdict appends a synthetic "geo_block" verdict when the IP's
+// country or ASN matches the policy block lists.  Returns verdicts unchanged
+// when enrichment is disabled or the IP is not in any block list.
+// The injected verdict carries GeoBlockScore so it pushes the combined score
+// above the ban threshold even on first contact (no strikes needed).
+func (d *Daemon) maybeInjectGeoVerdict(ctx context.Context, ip netip.Addr, verdicts []sdk.Verdict) []sdk.Verdict {
+	if d.enricher == nil {
+		return verdicts
+	}
+	if len(d.policy.BlockCountries) == 0 && len(d.policy.BlockASNs) == 0 {
+		return verdicts
+	}
+
+	enr := d.enricher.Lookup(ip)
+
+	// Country check.
+	if enr.Country != "" {
+		for _, c := range d.policy.BlockCountries {
+			if strings.EqualFold(c, enr.Country) {
+				slog.InfoContext(ctx, "daemon: geo_block country match",
+					"ip", ip, "country", enr.Country)
+				return append(verdicts, sdk.Verdict{
+					IP:       ip,
+					Score:    config.GeoBlockScore,
+					Category: "geo_block",
+					Source:   "policy:block_countries",
+					Reason:   "blocked country: " + enr.Country,
+				})
+			}
+		}
+	}
+
+	// ASN check (policy stores "AS12345", enrichment stores uint32).
+	if enr.ASN != 0 {
+		asnStr := fmt.Sprintf("AS%d", enr.ASN)
+		for _, a := range d.policy.BlockASNs {
+			if strings.EqualFold(a, asnStr) {
+				slog.InfoContext(ctx, "daemon: geo_block ASN match",
+					"ip", ip, "asn", asnStr, "org", enr.ASNOrg)
+				return append(verdicts, sdk.Verdict{
+					IP:       ip,
+					Score:    config.GeoBlockScore,
+					Category: "geo_block",
+					Source:   "policy:block_asns",
+					Reason:   fmt.Sprintf("blocked ASN: %s (%s)", asnStr, enr.ASNOrg),
+				})
+			}
+		}
+	}
+
+	return verdicts
 }
 
 // parse returns Events from raw using the first matching parser.
