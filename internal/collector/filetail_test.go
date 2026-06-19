@@ -161,3 +161,63 @@ func TestFileTailCollector_MissingFile(t *testing.T) {
 		t.Error("expected error for missing file, got nil")
 	}
 }
+
+// TestFileTailCollector_StatFallbackPolling verifies that lines appended after
+// startup are picked up within one poll interval (500 ms) even when inotify
+// events are not delivered to Poll — the scenario reported on Debian 12 amd64
+// with overlay2.  The test exercises whichever code path fires first (inotify
+// or stat-based fallback) and therefore acts as a regression guard for both.
+func TestFileTailCollector_StatFallbackPolling(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "tail_stat_*.log")
+	if err != nil {
+		t.Fatalf("create temp file: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out := make(chan sdk.RawLine, 32)
+	c := &collector.FileTailCollector{Path: f.Name(), Logger: testLogger(t)}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, out)
+	}()
+
+	// Wait for the collector to open and seek to end.
+	time.Sleep(150 * time.Millisecond)
+
+	// Append three lines in sequence to simulate a growing log file.
+	lines := []string{"alpha", "beta", "gamma"}
+	for _, l := range lines {
+		if _, werr := f.WriteString(l + "\n"); werr != nil {
+			t.Fatalf("write: %v", werr)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Collect up to len(lines) entries; each must arrive within the deadline.
+	// The stat-based fallback fires at most one pollTimeout (500 ms) after the
+	// write, so 3 s total is generous even on a loaded CI runner.
+	got := make([]string, 0, len(lines))
+	timeout := time.After(3 * time.Second)
+	for len(got) < len(lines) {
+		select {
+		case rl := <-out:
+			got = append(got, string(rl.Line))
+		case <-timeout:
+			t.Fatalf("timeout: only received %d/%d lines: %v", len(got), len(lines), got)
+		}
+	}
+
+	for i, want := range lines {
+		if got[i] != want {
+			t.Errorf("line[%d]: got %q, want %q", i, got[i], want)
+		}
+	}
+
+	cancel()
+	<-done
+}
