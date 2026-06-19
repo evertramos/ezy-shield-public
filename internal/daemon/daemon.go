@@ -17,6 +17,7 @@ import (
 	"github.com/evertramos/ezy-shield/internal/ai"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/decision"
+	"github.com/evertramos/ezy-shield/internal/enrich"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/rules"
 	"github.com/evertramos/ezy-shield/pkg/sdk"
@@ -58,6 +59,7 @@ type Config struct {
 	AIProvider sdk.AIProvider     // nil = no AI analysis
 	AIBudget   *ai.Budget         // nil = no budget tracking
 	AICache    *ai.Cache          // nil = no verdict caching
+	Enricher   *enrich.Enricher   // nil = no GeoIP/ASN enrichment
 	SocketPath string             // defaults to DefaultSocketPath
 	Version    string
 	MaxIPs     int // LRU cap; 0 = DefaultMaxIPs
@@ -78,6 +80,7 @@ type Daemon struct {
 	collectors []sdk.Collector
 	enforcer   sdk.Enforcer
 	notifier   *notify.Dispatcher
+	enricher   *enrich.Enricher // nil = enrichment disabled
 
 	// AI optional components; all three must be non-nil to enable AI analysis.
 	aiProvider     sdk.AIProvider
@@ -149,6 +152,7 @@ func New(dcfg Config) (*Daemon, error) {
 		aiProvider: dcfg.AIProvider,
 		aiBudget:   dcfg.AIBudget,
 		aiCache:    dcfg.AICache,
+		enricher:   dcfg.Enricher,
 		socketPath: socketPath,
 		version:    dcfg.Version,
 		startTime:  time.Now(),
@@ -378,12 +382,16 @@ func (d *Daemon) maybeConsultAI(ctx context.Context, ip netip.Addr, verdicts []s
 		return verdicts
 	}
 
-	// Collect aggregates for all windows.
+	// Collect aggregates for all windows; populate enrichment when available.
 	now := time.Now()
 	windows := d.agg.Windows()
 	aggs := make([]sdk.Aggregate, 0, len(windows))
 	for _, w := range windows {
-		aggs = append(aggs, d.agg.Aggregate(ip, w, now))
+		a := d.agg.Aggregate(ip, w, now)
+		if d.enricher != nil {
+			a.Enrich = d.enricher.Lookup(ip)
+		}
+		aggs = append(aggs, a)
 	}
 
 	// Cache check — keyed on first (shortest) window aggregate behavior signature.
@@ -439,11 +447,16 @@ func (d *Daemon) parse(raw sdk.RawLine) ([]sdk.Event, error) {
 }
 
 // evaluateRules aggregates all windows for ip and collects triggered verdicts.
+// When an enricher is configured, each aggregate's Enrich field is populated
+// before being passed to the rule engine.
 func (d *Daemon) evaluateRules(ctx context.Context, ip netip.Addr) []sdk.Verdict {
 	now := time.Now()
 	var verdicts []sdk.Verdict
 	for _, w := range d.agg.Windows() {
 		agg := d.agg.Aggregate(ip, w, now)
+		if d.enricher != nil {
+			agg.Enrich = d.enricher.Lookup(ip)
+		}
 		verdicts = append(verdicts, d.ruleEng.Evaluate(ctx, agg)...)
 	}
 	return verdicts
