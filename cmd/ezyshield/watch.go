@@ -142,7 +142,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 
 	var disp *notify.Dispatcher
 	if cfg.Notify != nil {
-		notifiers, err := buildNotifiers(cfg.Notify, logger)
+		notifiers, sevs, err := buildNotifiers(cfg.Notify, logger)
 		if err != nil {
 			return fmt.Errorf("watch: build notifiers: %w", err)
 		}
@@ -152,7 +152,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 				dedupSec = notify.DefaultDedupWindowSec
 			}
 			disp = notify.New(notifiers, cfg.Notify.RateLimitPerMinute,
-				time.Duration(dedupSec)*time.Second, nil)
+				time.Duration(dedupSec)*time.Second, sevs)
 		}
 	}
 
@@ -259,12 +259,68 @@ func buildCollectors(cfg *config.Config, logger *slog.Logger) []sdk.Collector {
 
 // buildNotifiers builds sdk.Notifier instances from the notify config.
 // Credentials are resolved from environment variables via SecretRef.
-func buildNotifiers(cfg *config.NotifyCfg, logger *slog.Logger) ([]sdk.Notifier, error) {
-	// Notifier construction is deferred to issue #10 implementations.
-	// Return empty slice when no notifier packages are configured yet.
+// The returned severity map keys on Notifier.Name(); a nil or absent entry means all severities.
+func buildNotifiers(cfg *config.NotifyCfg, logger *slog.Logger) ([]sdk.Notifier, map[string][]string, error) {
 	_ = logger
-	_ = cfg
-	return nil, nil
+	var notifiers []sdk.Notifier
+	severities := make(map[string][]string)
+
+	if t := cfg.Telegram; t != nil {
+		token, err := t.BotToken.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("telegram: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewTelegram(token, t.ChatIDs))
+		if len(t.Severity) > 0 {
+			severities["telegram"] = t.Severity
+		}
+	}
+
+	if e := cfg.Email; e != nil {
+		password, err := e.Password.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("email: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewEmail(e.From, e.To, e.Host, e.Port, e.Username, password, e.TLS))
+		if len(e.Severity) > 0 {
+			severities["email"] = e.Severity
+		}
+	}
+
+	if sl := cfg.Slack; sl != nil {
+		url, err := sl.WebhookURL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("slack: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewSlack(url, sl.Channel))
+		if len(sl.Severity) > 0 {
+			severities["slack"] = sl.Severity
+		}
+	}
+
+	if di := cfg.Discord; di != nil {
+		url, err := di.WebhookURL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("discord: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewDiscord(url))
+		if len(di.Severity) > 0 {
+			severities["discord"] = di.Severity
+		}
+	}
+
+	if wh := cfg.Webhook; wh != nil {
+		url, err := wh.URL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("webhook: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewWebhook(url, wh.Headers))
+		if len(wh.Severity) > 0 {
+			severities["webhook"] = wh.Severity
+		}
+	}
+
+	return notifiers, severities, nil
 }
 
 // dirOf returns the directory part of path.

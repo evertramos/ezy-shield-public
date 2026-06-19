@@ -32,6 +32,36 @@ type NotifyCfg struct {
 	DedupWindowSec int          `yaml:"dedup_window_sec"`
 	Telegram       *TelegramCfg `yaml:"telegram"`
 	Email          *EmailCfg    `yaml:"email"`
+	Slack          *SlackCfg    `yaml:"slack"`
+	Discord        *DiscordCfg  `yaml:"discord"`
+	Webhook        *WebhookCfg  `yaml:"webhook"`
+}
+
+// SlackCfg configures the Slack incoming webhook notification channel.
+// WebhookURL must be an "env:VARNAME" reference; inline values are rejected.
+type SlackCfg struct {
+	WebhookURL SecretRef `yaml:"webhook_url"`
+	// Channel overrides the default channel configured in the Slack app (e.g. "#security").
+	// Leave empty to use the app default.
+	Channel  string   `yaml:"channel"`
+	Severity []string `yaml:"severity"`
+}
+
+// DiscordCfg configures the Discord webhook notification channel.
+// WebhookURL must be an "env:VARNAME" reference; inline values are rejected.
+type DiscordCfg struct {
+	WebhookURL SecretRef `yaml:"webhook_url"`
+	Severity   []string  `yaml:"severity"`
+}
+
+// WebhookCfg configures a generic HTTP webhook notification channel.
+// URL must be an "env:VARNAME" reference; inline values are rejected.
+// Headers values are passed verbatim on every request; use them for bearer tokens
+// or API keys (values must come from environment variables, not inline config).
+type WebhookCfg struct {
+	URL      SecretRef         `yaml:"url"`
+	Headers  map[string]string `yaml:"headers"`
+	Severity []string          `yaml:"severity"`
 }
 
 // TelegramCfg configures the Telegram Bot notification channel.
@@ -317,6 +347,36 @@ func validateNotify(n *NotifyCfg) error {
 		for i, s := range e.Severity {
 			if !validSeverities[s] {
 				return fmt.Errorf("email.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if sl := n.Slack; sl != nil {
+		if !sl.WebhookURL.IsSet() {
+			return fmt.Errorf("slack: 'webhook_url' is required")
+		}
+		for i, s := range sl.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("slack.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if di := n.Discord; di != nil {
+		if !di.WebhookURL.IsSet() {
+			return fmt.Errorf("discord: 'webhook_url' is required")
+		}
+		for i, s := range di.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("discord.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if wh := n.Webhook; wh != nil {
+		if !wh.URL.IsSet() {
+			return fmt.Errorf("webhook: 'url' is required")
+		}
+		for i, s := range wh.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("webhook.severity[%d]: %q is not one of info|warn|critical", i, s)
 			}
 		}
 	}
