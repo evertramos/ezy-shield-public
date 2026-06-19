@@ -93,6 +93,7 @@ type NFTablesCfg struct {
 // APIKey must be an "env:VARNAME" reference; inline values are rejected at load time.
 type AICfg struct {
 	Provider         string    `yaml:"provider"`
+	Model            string    `yaml:"model"`
 	APIKey           SecretRef `yaml:"api_key"`
 	AmbiguousBand    [2]int    `yaml:"ambiguous_band"`
 	TokenBudgetDaily int       `yaml:"token_budget_daily"`
