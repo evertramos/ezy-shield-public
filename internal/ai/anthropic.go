@@ -56,9 +56,13 @@ func NewAnthropicProvider(
 	if err != nil {
 		return nil, fmt.Errorf("ai: anthropic api_key: %w", err)
 	}
+	model := cfg.Model
+	if model == "" {
+		model = defaultModel
+	}
 	return &AnthropicProvider{
 		apiKey:    key,
-		model:     defaultModel,
+		model:     model,
 		endpoint:  anthropicEndpoint,
 		client:    &http.Client{Timeout: 30 * time.Second},
 		allowlist: allowlist,

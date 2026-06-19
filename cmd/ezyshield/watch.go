@@ -154,9 +154,18 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		if len(policy.Strikes) > 0 {
 			maxTTL = policy.Strikes[len(policy.Strikes)-1].TTL.AsDuration()
 		}
-		prov, err := ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
-		if err != nil {
-			slog.Warn("watch: AI provider unavailable; continuing without AI", "err", err)
+		var (
+			prov    sdk.AIProvider
+			provErr error
+		)
+		switch cfg.AI.Provider {
+		case "openai":
+			prov, provErr = ai.NewOpenAIProvider(cfg.AI, allowlist, maxTTL, nil)
+		default:
+			prov, provErr = ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
+		}
+		if provErr != nil {
+			slog.Warn("watch: AI provider unavailable; continuing without AI", "err", provErr)
 		} else {
 			cacheTTL := cfg.AI.CacheTTL.AsDuration()
 			if cacheTTL == 0 {
