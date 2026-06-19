@@ -20,6 +20,14 @@ collectors: []
 #   nftables:
 #     table: inet ezyshield
 #     set:   blocked
+#
+#   # Cloudflare edge enforcer — blocks IPs at the CF edge (issue #45).
+#   # Scope the token to Zone:Firewall:Edit on each listed zone (least-privilege).
+#   # cloudflare:
+#     # api_token: env:EZYSHIELD_CF_TOKEN   # must be "env:VARNAME"; inline values rejected
+#     # zone_ids:
+#     #   - abc123def456                    # Cloudflare zone ID (Dashboard → Overview)
+#     # action: block                       # block | challenge | js_challenge (default: block)
 
 # AI analysis (issue #12) — disabled by default
 # ai:

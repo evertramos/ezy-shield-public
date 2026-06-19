@@ -77,9 +77,10 @@ type CollectorCfg struct {
 	Parser string `yaml:"parser"`
 }
 
-// EnforceCfg configures local enforcement backends.
+// EnforceCfg configures local and edge enforcement backends.
 type EnforceCfg struct {
-	NFTables *NFTablesCfg `yaml:"nftables"`
+	NFTables   *NFTablesCfg   `yaml:"nftables"`
+	Cloudflare *CloudflareCfg `yaml:"cloudflare"`
 }
 
 // NFTablesCfg holds nftables enforcer settings.
@@ -87,6 +88,16 @@ type NFTablesCfg struct {
 	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield/enforcer.sock
 	Table  string `yaml:"table"`
 	Set    string `yaml:"set"`
+}
+
+// CloudflareCfg holds Cloudflare edge enforcer settings.
+// APIToken must be an "env:VARNAME" reference; inline values are rejected.
+// Scope the token to Firewall:edit on each listed zone (least-privilege).
+type CloudflareCfg struct {
+	APIToken SecretRef `yaml:"api_token"`
+	ZoneIDs  []string  `yaml:"zone_ids"`
+	// Action is the rule mode: "block" (default), "challenge", or "js_challenge".
+	Action string `yaml:"action"`
 }
 
 // ProviderCfg describes one provider entry in a failover chain.
@@ -161,6 +172,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("enforce.nftables: %w", err)
 		}
 	}
+	if c.Enforce != nil && c.Enforce.Cloudflare != nil {
+		if err := validateCloudflare(*c.Enforce.Cloudflare); err != nil {
+			return fmt.Errorf("enforce.cloudflare: %w", err)
+		}
+	}
 	if c.Notify != nil {
 		if err := validateNotify(c.Notify); err != nil {
 			return fmt.Errorf("notify: %w", err)
@@ -221,6 +237,28 @@ func validateCollector(col CollectorCfg, idx int) error {
 	}
 	if col.Parser != "" && !validParserNames[col.Parser] {
 		return fmt.Errorf("collectors[%d]: invalid parser %q (must be nginx|ssh)", idx, col.Parser)
+	}
+	return nil
+}
+
+var validCFActions = map[string]bool{
+	"block": true, "challenge": true, "js_challenge": true,
+}
+
+func validateCloudflare(cf CloudflareCfg) error {
+	if !cf.APIToken.IsSet() {
+		return fmt.Errorf("'api_token' is required")
+	}
+	if len(cf.ZoneIDs) == 0 {
+		return fmt.Errorf("at least one 'zone_ids' entry is required")
+	}
+	for i, z := range cf.ZoneIDs {
+		if z == "" {
+			return fmt.Errorf("zone_ids[%d]: must not be empty", i)
+		}
+	}
+	if cf.Action != "" && !validCFActions[cf.Action] {
+		return fmt.Errorf("'action' must be block|challenge|js_challenge, got %q", cf.Action)
 	}
 	return nil
 }

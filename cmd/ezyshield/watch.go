@@ -127,6 +127,19 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		enf = enforce.New(sockPath, allowlist)
 	}
 
+	if cfg.Enforce != nil && cfg.Enforce.Cloudflare != nil {
+		cfEnf, cfErr := enforce.NewCloudflareEnforcer(cfg.Enforce.Cloudflare, parseAllowlist(policy))
+		if cfErr != nil {
+			slog.Warn("watch: cloudflare enforcer unavailable; continuing without it", "err", cfErr)
+		} else {
+			if enf != nil {
+				enf = enforce.NewMulti(enf, cfEnf)
+			} else {
+				enf = cfEnf
+			}
+		}
+	}
+
 	var disp *notify.Dispatcher
 	if cfg.Notify != nil {
 		notifiers, err := buildNotifiers(cfg.Notify, logger)
