@@ -133,12 +133,12 @@ func (p *OpenAIProvider) Analyze(
 	}
 
 	if callErr != nil {
-		slog.WarnContext(ctx, "ai: openai falling back to rules engine",
-			"attempts", maxOpenAIRetries+1, "err", callErr)
 		if p.fallback != nil {
-			verdicts = p.fallback(batch)
+			slog.WarnContext(ctx, "ai: openai falling back to rules engine",
+				"attempts", maxOpenAIRetries+1, "err", callErr)
+			return p.fallback(batch), usage, nil
 		}
-		return verdicts, usage, nil
+		return nil, usage, fmt.Errorf("ai: openai: %w", callErr)
 	}
 
 	verdicts = p.clamp(ctx, verdicts)

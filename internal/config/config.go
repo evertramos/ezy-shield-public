@@ -89,17 +89,33 @@ type NFTablesCfg struct {
 	Set    string `yaml:"set"`
 }
 
+// ProviderCfg describes one provider entry in a failover chain.
+// Per-entry fields override the parent AICfg values when non-zero.
+// APIKey must be an "env:VARNAME" reference; inline values are rejected.
+type ProviderCfg struct {
+	Name             string    `yaml:"name"`
+	Priority         int       `yaml:"priority"`
+	Model            string    `yaml:"model"`
+	APIKey           SecretRef `yaml:"api_key"`
+	Endpoint         string    `yaml:"endpoint"`
+	TokenBudgetDaily int       `yaml:"token_budget_daily"`
+}
+
 // AICfg holds AI provider settings.
+// Use the single-provider form (provider: name, api_key: env:VAR) or the
+// multi-provider form (providers: [{name:, priority:, ...}]).
+// When both are present, providers takes precedence.
 // APIKey must be an "env:VARNAME" reference; inline values are rejected at load time.
 type AICfg struct {
 	Provider string    `yaml:"provider"`
 	Model    string    `yaml:"model"`
 	APIKey   SecretRef `yaml:"api_key"`
 	// Endpoint is the base URL for the AI provider; used by ollama (default http://localhost:11434).
-	Endpoint         string   `yaml:"endpoint"`
-	AmbiguousBand    [2]int   `yaml:"ambiguous_band"`
-	TokenBudgetDaily int      `yaml:"token_budget_daily"`
-	CacheTTL         Duration `yaml:"cache_ttl"`
+	Endpoint         string        `yaml:"endpoint"`
+	AmbiguousBand    [2]int        `yaml:"ambiguous_band"`
+	TokenBudgetDaily int           `yaml:"token_budget_daily"`
+	CacheTTL         Duration      `yaml:"cache_ttl"`
+	Providers        []ProviderCfg `yaml:"providers"`
 }
 
 // LoadConfig reads and strictly validates the config.yaml at path.
@@ -148,6 +164,32 @@ func (c *Config) Validate() error {
 	if c.Notify != nil {
 		if err := validateNotify(c.Notify); err != nil {
 			return fmt.Errorf("notify: %w", err)
+		}
+	}
+	if c.AI != nil {
+		if err := validateAI(c.AI); err != nil {
+			return fmt.Errorf("ai: %w", err)
+		}
+	}
+	return nil
+}
+
+var validProviderNames = map[string]bool{
+	"anthropic": true,
+	"openai":    true,
+	"ollama":    true,
+}
+
+func validateAI(ai *AICfg) error {
+	for i, p := range ai.Providers {
+		if p.Name == "" {
+			return fmt.Errorf("ai.providers[%d]: 'name' is required", i)
+		}
+		if !validProviderNames[p.Name] {
+			return fmt.Errorf("ai.providers[%d]: unknown provider %q (must be anthropic|openai|ollama)", i, p.Name)
+		}
+		if p.Priority < 0 {
+			return fmt.Errorf("ai.providers[%d]: priority must be >= 0", i)
 		}
 	}
 	return nil
