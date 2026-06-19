@@ -148,34 +148,51 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		aiBudget   *ai.Budget
 		aiCache    *ai.Cache
 	)
-	if cfg.AI != nil && (cfg.AI.APIKey.IsSet() || cfg.AI.Provider == "ollama") {
+	if cfg.AI != nil {
 		allowlist := parseAllowlist(policy)
 		maxTTL := time.Duration(0)
 		if len(policy.Strikes) > 0 {
 			maxTTL = policy.Strikes[len(policy.Strikes)-1].TTL.AsDuration()
 		}
-		var (
-			prov    sdk.AIProvider
-			provErr error
-		)
-		switch cfg.AI.Provider {
-		case "openai":
-			prov, provErr = ai.NewOpenAIProvider(cfg.AI, allowlist, maxTTL, nil)
-		case "ollama":
-			prov, provErr = ai.NewOllamaProvider(cfg.AI, allowlist, maxTTL, nil)
-		default:
-			prov, provErr = ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
+		cacheTTL := cfg.AI.CacheTTL.AsDuration()
+		if cacheTTL == 0 {
+			cacheTTL = 15 * time.Minute
 		}
-		if provErr != nil {
-			slog.Warn("watch: AI provider unavailable; continuing without AI", "err", provErr)
-		} else {
-			cacheTTL := cfg.AI.CacheTTL.AsDuration()
-			if cacheTTL == 0 {
-				cacheTTL = 15 * time.Minute
+
+		if len(cfg.AI.Providers) > 0 {
+			// Multi-provider failover chain: build each provider in priority order.
+			chain, chainErr := buildAIChain(cfg.AI, allowlist, maxTTL, db)
+			if chainErr != nil {
+				slog.Warn("watch: AI chain unavailable; continuing without AI", "err", chainErr)
+			} else {
+				aiProvider = chain
+				// Chain-level budget with daily=0 (unlimited); per-provider budgets
+				// are managed inside the chain. This keeps the daemon's budget
+				// pre-check non-blocking while the chain enforces per-provider limits.
+				aiBudget = ai.NewBudget("chain", 0, db)
+				aiCache = ai.NewCache(cacheTTL)
 			}
-			aiProvider = prov
-			aiBudget = ai.NewBudget(prov.Name(), cfg.AI.TokenBudgetDaily, db)
-			aiCache = ai.NewCache(cacheTTL)
+		} else if cfg.AI.APIKey.IsSet() || cfg.AI.Provider == "ollama" {
+			// Single-provider path (backward compatible).
+			var (
+				prov    sdk.AIProvider
+				provErr error
+			)
+			switch cfg.AI.Provider {
+			case "openai":
+				prov, provErr = ai.NewOpenAIProvider(cfg.AI, allowlist, maxTTL, nil)
+			case "ollama":
+				prov, provErr = ai.NewOllamaProvider(cfg.AI, allowlist, maxTTL, nil)
+			default:
+				prov, provErr = ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
+			}
+			if provErr != nil {
+				slog.Warn("watch: AI provider unavailable; continuing without AI", "err", provErr)
+			} else {
+				aiProvider = prov
+				aiBudget = ai.NewBudget(prov.Name(), cfg.AI.TokenBudgetDaily, db)
+				aiCache = ai.NewCache(cacheTTL)
+			}
 		}
 	}
 
@@ -245,6 +262,77 @@ func dirOf(path string) string {
 		}
 	}
 	return "."
+}
+
+// buildAIChain constructs a ChainProvider from cfg.AI.Providers sorted by
+// priority ascending (1 = highest). Each entry gets its own per-provider budget.
+// Entries that fail to construct are logged and skipped; if no entries succeed
+// an error is returned.
+func buildAIChain(
+	cfg *config.AICfg,
+	allowlist []netip.Prefix,
+	maxTTL time.Duration,
+	store ai.BudgetStore,
+) (*ai.ChainProvider, error) {
+	// Sort by priority (ascending); stable so equal-priority order is config order.
+	sorted := make([]config.ProviderCfg, len(cfg.Providers))
+	copy(sorted, cfg.Providers)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && sorted[j].Priority < sorted[j-1].Priority; j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+
+	var entries []ai.ChainEntry
+	for _, pcfg := range sorted {
+		merged := mergeProviderCfg(cfg, pcfg)
+		var (
+			prov    sdk.AIProvider
+			provErr error
+		)
+		switch pcfg.Name {
+		case "openai":
+			prov, provErr = ai.NewOpenAIProvider(merged, allowlist, maxTTL, nil)
+		case "ollama":
+			prov, provErr = ai.NewOllamaProvider(merged, allowlist, maxTTL, nil)
+		default:
+			prov, provErr = ai.NewAnthropicProvider(merged, allowlist, maxTTL, nil)
+		}
+		if provErr != nil {
+			slog.Warn("watch: AI chain: provider init failed, skipping",
+				"provider", pcfg.Name, "err", provErr)
+			continue
+		}
+		daily := pcfg.TokenBudgetDaily
+		if daily == 0 {
+			daily = cfg.TokenBudgetDaily
+		}
+		entries = append(entries, ai.ChainEntry{
+			Provider: prov,
+			Budget:   ai.NewBudget(pcfg.Name, daily, store),
+		})
+	}
+
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("ai chain: no providers could be initialised")
+	}
+	return ai.NewChainProvider(entries), nil
+}
+
+// mergeProviderCfg copies the global AICfg and applies per-provider overrides.
+func mergeProviderCfg(base *config.AICfg, p config.ProviderCfg) *config.AICfg {
+	merged := *base
+	merged.Provider = p.Name
+	if p.Model != "" {
+		merged.Model = p.Model
+	}
+	if p.APIKey.IsSet() {
+		merged.APIKey = p.APIKey
+	}
+	if p.Endpoint != "" {
+		merged.Endpoint = p.Endpoint
+	}
+	return &merged
 }
 
 // parseAllowlist builds a []netip.Prefix from policy allowlist + admin_cidrs.
