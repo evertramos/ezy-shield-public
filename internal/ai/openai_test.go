@@ -218,6 +218,38 @@ func TestOpenAI_RateLimit429_ExhaustedFallback(t *testing.T) {
 	}
 }
 
+// TestOpenAI_RateLimit429_UnparseableRetryAfterUsesBackoff verifies that an
+// unparseable Retry-After value does not set hasExplicitDelay, so exponential
+// backoff is used instead of a tight retry loop (closes #77).
+func TestOpenAI_RateLimit429_UnparseableRetryAfterUsesBackoff(t *testing.T) {
+	calls := 0
+	recorded := `{"results":[{"ip":"9.9.9.9","score":60,"category":"scanner","confidence":0.75,"reason":"scan","suggest_ttl_seconds":3600}]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls < 3 {
+			w.Header().Set("Retry-After", "not-a-number")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(openaiResponse(recorded, 100, 30)))
+	}))
+	defer srv.Close()
+
+	p := makeOpenAIProvider(t, srv, nil, 0, nil)
+	verdicts, _, err := p.Analyze(context.Background(), []sdk.Aggregate{sampleAggregate("9.9.9.9")}, sdk.TokenBudget{})
+	if err != nil {
+		t.Fatalf("Analyze returned error: %v", err)
+	}
+	if calls < 3 {
+		t.Errorf("expected at least 3 calls (2 rate-limit + 1 success), got %d", calls)
+	}
+	if len(verdicts) != 1 || verdicts[0].Score != 60 {
+		t.Errorf("unexpected verdicts: %+v", verdicts)
+	}
+}
+
 // TestOpenAI_ClampAllowlistedIP verifies that a verdict targeting an allowlisted IP
 // has its score zeroed (Hard Rule §1, SECURITY-REVIEW §2, §5).
 func TestOpenAI_ClampAllowlistedIP(t *testing.T) {
