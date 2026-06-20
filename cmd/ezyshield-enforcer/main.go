@@ -21,7 +21,7 @@ import (
 )
 
 func main() {
-	socketPath := flag.String("socket", "/run/ezyshield/enforcer.sock", "path to the enforcer unix socket")
+	socketPath := flag.String("socket", "/run/ezyshield-enforcer/enforcer.sock", "path to the enforcer unix socket")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
