@@ -54,6 +54,25 @@ socket_path: /run/ezyshield/ezyshield.sock
 	}
 }
 
+func TestLoadConfig_RulesPath(t *testing.T) {
+	t.Parallel()
+	cfg := mustLoadConfig(t, `
+data_dir: /var/lib/ezyshield
+rules_path: /etc/ezyshield/rules.yaml
+`)
+	if cfg.RulesPath != "/etc/ezyshield/rules.yaml" {
+		t.Errorf("RulesPath = %q, want /etc/ezyshield/rules.yaml", cfg.RulesPath)
+	}
+}
+
+func TestLoadConfig_RulesPathEmpty(t *testing.T) {
+	t.Parallel()
+	cfg := mustLoadConfig(t, "data_dir: /tmp\n")
+	if cfg.RulesPath != "" {
+		t.Errorf("RulesPath = %q, want empty (uses embedded defaults)", cfg.RulesPath)
+	}
+}
+
 func TestLoadConfig_ValidLogLevel(t *testing.T) {
 	t.Parallel()
 	for _, level := range []string{"debug", "info", "warn", "error"} {
