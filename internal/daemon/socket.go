@@ -14,6 +14,14 @@ import (
 	"github.com/evertramos/ezy-shield/pkg/sdk"
 )
 
+// asnString formats a uint32 ASN as "AS<n>", or "" when zero.
+func asnString(n uint32) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("AS%d", n)
+}
+
 const (
 	// socketPerm is the permission bits for the control socket (owner+group rw).
 	socketPerm = 0o660
@@ -125,7 +133,8 @@ func (d *Daemon) handleStatus(ctx context.Context) SocketResponse {
 	return SocketResponse{OK: true, Data: raw}
 }
 
-// handleList returns all active bans from the store.
+// handleList returns all active bans from the store, enriched with geo data
+// when an enricher is configured.
 func (d *Daemon) handleList(ctx context.Context) SocketResponse {
 	bans, err := d.store.ActiveBans(ctx)
 	if err != nil {
@@ -138,12 +147,18 @@ func (d *Daemon) handleList(ctx context.Context) SocketResponse {
 		if b.TTL > 0 {
 			ttl = b.TTL.Round(time.Second).String()
 		}
-		entries = append(entries, BanEntry{
+		e := BanEntry{
 			IP:     b.IP.String(),
 			TTL:    ttl,
 			Strike: b.Strike,
 			Reason: b.Reason,
-		})
+		}
+		if d.enricher != nil {
+			enr := d.enricher.Lookup(b.IP)
+			e.Country = enr.Country
+			e.ASN = asnString(enr.ASN)
+		}
+		entries = append(entries, e)
 	}
 	raw, _ := json.Marshal(entries)
 	return SocketResponse{OK: true, Data: raw}

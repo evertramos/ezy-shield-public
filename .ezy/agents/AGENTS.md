@@ -53,7 +53,8 @@ addressed. "Looks fine" is not a review — cite file:line, why, and the fix.
 2. Check `docs/adr/` for relevant decisions before proposing design changes.
 3. Write/extend tests first when fixing bugs (reproduce, then fix).
 4. Run locally before pushing: `make lint test` (must be green).
-5. If a task seems to require breaking a Hard Rule, stop and open a discussion issue instead.
+5. **Before opening the PR**: walk `docs/SECURITY-REVIEW.md §10` (code quality self-review) on every function you wrote or modified. This is mandatory — PRs that skip this step will be rejected.
+6. If a task seems to require breaking a Hard Rule, stop and open a discussion issue instead.
 
 ## Commit / PR Style
 

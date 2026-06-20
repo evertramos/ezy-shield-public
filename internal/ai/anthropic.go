@@ -56,9 +56,13 @@ func NewAnthropicProvider(
 	if err != nil {
 		return nil, fmt.Errorf("ai: anthropic api_key: %w", err)
 	}
+	model := cfg.Model
+	if model == "" {
+		model = defaultModel
+	}
 	return &AnthropicProvider{
 		apiKey:    key,
-		model:     defaultModel,
+		model:     model,
 		endpoint:  anthropicEndpoint,
 		client:    &http.Client{Timeout: 30 * time.Second},
 		allowlist: allowlist,
@@ -106,12 +110,12 @@ func (p *AnthropicProvider) Analyze(
 	}
 
 	if callErr != nil {
-		slog.WarnContext(ctx, "ai: anthropic falling back to rules engine",
-			"attempts", maxRetries+1, "err", callErr)
 		if p.fallback != nil {
-			verdicts = p.fallback(batch)
+			slog.WarnContext(ctx, "ai: anthropic falling back to rules engine",
+				"attempts", maxRetries+1, "err", callErr)
+			return p.fallback(batch), usage, nil
 		}
-		return verdicts, usage, nil
+		return nil, usage, fmt.Errorf("ai: anthropic: %w", callErr)
 	}
 
 	verdicts = p.clamp(ctx, verdicts)

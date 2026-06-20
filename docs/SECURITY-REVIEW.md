@@ -224,3 +224,56 @@ mass false-ban / lock-out. Block merge until resolved.
 - Forgetting that plugin output and edge-API responses are *also* untrusted input.
 - Focusing only on remote attackers and missing the **lock-out / self-DoS** class,
   which is the most likely real incident for this kind of tool.
+
+---
+
+## 10. 🟡 Code quality self-review (mandatory before opening PR)
+
+Before opening a PR, the authoring agent MUST walk through this checklist on
+every function written or modified. These are not style nits — each item has
+caused real bugs in this project.
+
+### Dead code & reachability
+- [ ] Every `if/else/switch` branch is **reachable**. Trace through: can the
+      condition actually be true given prior guards? Remove dead branches.
+- [ ] Every `return` early-exit doesn't orphan logic below it.
+
+### Error paths & secrets
+- [ ] Error messages from `fmt.Errorf` or returned `error` values **never**
+      contain secrets (API keys, tokens, passwords). Use `%w` on inner errors
+      but verify the chain doesn't surface a URL with embedded credentials.
+- [ ] HTTP clients: if the URL contains secrets, wrap errors without `%v` on
+      the request/URL. Use `req.URL.Query()` to build parameterized URLs.
+
+### Retry & backoff
+- [ ] Any retry loop has a **bounded** delay. If parsing a delay header fails,
+      fall back to exponential backoff — never retry with delay=0.
+- [ ] Rate limit handling: `hasExplicitDelay` or similar flags are only set when
+      the delay value is **successfully parsed**, not when the header merely exists.
+
+### Context propagation
+- [ ] Background goroutines (timers, AfterFunc, debounce) use the **service
+      context** or a derived context with timeout — never `context.Background()`.
+- [ ] On shutdown (context cancellation), goroutines either skip pending work or
+      complete it with a short deadline. No unbounded calls after cancel.
+
+### Injection & escaping
+- [ ] Every sink (Slack mrkdwn, Telegram MarkdownV2, HTML, shell) has a
+      dedicated escape function that covers **all** injection vectors for that
+      format, not just the obvious ones (e.g., Slack needs `@` escaping too).
+- [ ] Attacker-controlled data never reaches a sink without passing through the
+      appropriate escape function.
+
+### Uniqueness & collision
+- [ ] Maps/caches keyed by user-provided names: verify keys are **unique** in
+      the expected deployment scenarios. If duplicates are possible, namespace
+      with index or qualifying context (e.g., `name-0`, `name-1`).
+
+### The self-test
+After writing the code, re-read each function and ask:
+1. "What happens if this input is empty/nil/zero?"
+2. "What happens if this external call fails?"
+3. "Can an attacker control any value that reaches this code path?"
+4. "Is there a branch here that can never execute?"
+
+If any answer reveals an issue, fix it before pushing.

@@ -2,10 +2,37 @@ package ai
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/evertramos/ezy-shield/pkg/sdk"
 )
+
+// trackingBudgetStore records per-provider usage, unlike stubBudgetStore which
+// ignores the provider key. Used to verify budget-key isolation (issue #79).
+type trackingBudgetStore struct {
+	mu    sync.Mutex
+	usage map[string]sdk.Usage
+}
+
+func (t *trackingBudgetStore) RecordUsage(_ context.Context, provider string, u sdk.Usage) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.usage == nil {
+		t.usage = make(map[string]sdk.Usage)
+	}
+	cur := t.usage[provider]
+	cur.InputTokens += u.InputTokens
+	cur.OutputTokens += u.OutputTokens
+	t.usage[provider] = cur
+	return nil
+}
+
+func (t *trackingBudgetStore) TodayUsage(_ context.Context, provider string) (sdk.Usage, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.usage[provider], nil
+}
 
 // stubBudgetStore is an in-memory BudgetStore for tests.
 type stubBudgetStore struct {
@@ -143,5 +170,44 @@ func TestBudget_UsageRecorded(t *testing.T) {
 
 	if len(store.recorded) != 2 {
 		t.Errorf("expected 2 recorded usage entries, got %d", len(store.recorded))
+	}
+}
+
+// TestBudget_SharedKeySharesBucket reproduces issue #79: two Budget instances
+// with identical keys share the same store bucket and interfere with each other.
+func TestBudget_SharedKeySharesBucket(t *testing.T) {
+	store := &trackingBudgetStore{}
+	b1 := NewBudget("openai", 500, store)
+	b2 := NewBudget("openai", 500, store)
+	ctx := context.Background()
+
+	_, _ = b1.Consume(ctx, sdk.Usage{InputTokens: 400})
+
+	budget, err := b2.Current(ctx)
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+	// Key collision: b2 sees b1's consumption (only 100 remaining instead of 500).
+	if budget.Remaining == 500 {
+		t.Error("same-key budgets must share the store bucket (remaining must not be 500)")
+	}
+}
+
+// TestBudget_UniqueKeysIsolate verifies that Budget instances with different
+// keys are independent — the desired state after the fix in buildAIChain.
+func TestBudget_UniqueKeysIsolate(t *testing.T) {
+	store := &trackingBudgetStore{}
+	b1 := NewBudget("openai-0", 500, store)
+	b2 := NewBudget("openai-1", 500, store)
+	ctx := context.Background()
+
+	_, _ = b1.Consume(ctx, sdk.Usage{InputTokens: 400})
+
+	budget, err := b2.Current(ctx)
+	if err != nil {
+		t.Fatalf("Current: %v", err)
+	}
+	if budget.Remaining != 500 {
+		t.Errorf("unique-key budgets must be isolated: want remaining=500, got %d", budget.Remaining)
 	}
 }

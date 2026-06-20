@@ -38,7 +38,19 @@ type Policy struct {
 	MaxBansPerMinute int           `yaml:"max_bans_per_minute"`
 	Allowlist        []string      `yaml:"allowlist"`
 	AdminCIDRs       []string      `yaml:"admin_cidrs"`
+	// BlockCountries lists ISO 3166-1 alpha-2 country codes whose traffic receives
+	// an immediate score boost (+GeoBlockScore) toward the ban threshold.
+	// Requires GeoIP enrichment; silently skipped when enrichment is inactive.
+	// Example: [CN, RU, KP]
+	BlockCountries []string `yaml:"block_countries"`
+	// BlockASNs lists autonomous system numbers to block (format "AS12345").
+	// Same semantics as BlockCountries. Example: [AS16276, AS14061]
+	BlockASNs []string `yaml:"block_asns"`
 }
+
+// GeoBlockScore is the score added to verdicts from blocked countries or ASNs.
+// Set high enough to push any existing score above the default ban threshold (70).
+const GeoBlockScore = 100
 
 // StrikeEntry is one row in the strike escalation table.
 type StrikeEntry struct {
@@ -143,7 +155,35 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("admin_cidrs[%d]: invalid CIDR %q: %w", i, cidr, err)
 		}
 	}
+	for i, c := range p.BlockCountries {
+		if len(c) != 2 {
+			return fmt.Errorf("block_countries[%d]: %q is not a valid ISO 3166-1 alpha-2 code", i, c)
+		}
+	}
+	for i, a := range p.BlockASNs {
+		if _, err := parseASN(a); err != nil {
+			return fmt.Errorf("block_asns[%d]: %w", i, err)
+		}
+	}
 	return nil
+}
+
+// parseASN parses an ASN string of the form "AS12345" and returns the numeric value.
+func parseASN(s string) (uint32, error) {
+	if len(s) < 3 || (s[0] != 'A' && s[0] != 'a') || (s[1] != 'S' && s[1] != 's') {
+		return 0, fmt.Errorf("ASN %q must be in the form AS<number>", s)
+	}
+	var n uint64
+	for _, c := range s[2:] {
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("ASN %q must be in the form AS<number>", s)
+		}
+		n = n*10 + uint64(c-'0')
+		if n > 4294967295 {
+			return 0, fmt.Errorf("ASN %q number exceeds uint32 max", s)
+		}
+	}
+	return uint32(n), nil //nolint:gosec // validated above
 }
 
 // parseIPOrPrefix accepts a bare IP address or a CIDR prefix.

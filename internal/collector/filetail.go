@@ -103,6 +103,14 @@ func (c *FileTailCollector) Run(ctx context.Context, out chan<- sdk.RawLine) err
 
 	rotated := false // set when we see IN_MOVE_SELF / IN_DELETE_SELF
 
+	// lastSize tracks the file size seen at the previous iteration for the
+	// stat-based fallback that fires when inotify events are not delivered to
+	// Poll (reproducible on Debian 12 kernel 6.1 with overlay2 storage).
+	var lastSize int64
+	if fi, statErr := f.Stat(); statErr == nil {
+		lastSize = fi.Size()
+	}
+
 	for {
 		// Check context before blocking.
 		select {
@@ -123,7 +131,28 @@ func (c *FileTailCollector) Run(ctx context.Context, out chan<- sdk.RawLine) err
 		}
 
 		if n == 0 {
-			// Timeout — loop back to check ctx.
+			// Timeout — no inotify event. Apply stat-based fallback so that
+			// growth is caught even when Poll does not surface the inotify fd
+			// as readable (observed on Debian 12 amd64, overlay2 filesystem).
+			if fi, statErr := f.Stat(); statErr == nil {
+				if fi.Size() < lastSize {
+					// copytruncate: file was truncated in-place (logrotate).
+					// Seek to start so new content is not skipped, and discard
+					// any partial line from the old file that's still in buf.
+					_, _ = f.Seek(0, io.SeekStart)
+					lastSize = 0
+					buf = buf[:0]
+				}
+				if fi.Size() > lastSize {
+					buf, err = drainLines(f, buf, source, out, logger)
+					if err != nil {
+						logger.Debug("filetail: stat-fallback drain", slog.String("err", err.Error()))
+					}
+					if fi2, statErr2 := f.Stat(); statErr2 == nil {
+						lastSize = fi2.Size()
+					}
+				}
+			}
 			continue
 		}
 
@@ -139,6 +168,9 @@ func (c *FileTailCollector) Run(ctx context.Context, out chan<- sdk.RawLine) err
 			buf, err = drainLines(f, buf, source, out, logger)
 			if err != nil {
 				logger.Debug("filetail: drain error", slog.String("err", err.Error()))
+			}
+			if fi, statErr := f.Stat(); statErr == nil {
+				lastSize = fi.Size()
 			}
 
 			// Parse each inotify event.

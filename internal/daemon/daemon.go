@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 	"github.com/evertramos/ezy-shield/internal/ai"
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/decision"
+	"github.com/evertramos/ezy-shield/internal/enrich"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/rules"
 	"github.com/evertramos/ezy-shield/pkg/sdk"
@@ -45,6 +47,13 @@ type daemonStore interface {
 	Unban(ctx context.Context, ip netip.Addr) error
 }
 
+// geoLookup is the minimal interface consumed from *enrich.Enricher.
+// Using an interface here keeps the concrete type out of the daemon's
+// hot path and allows mock injection in tests.
+type geoLookup interface {
+	Lookup(addr netip.Addr) sdk.Enrichment
+}
+
 // Config carries all pre-built components the daemon wires together.
 // All fields except Policy and Store are optional (nil = feature disabled).
 type Config struct {
@@ -58,9 +67,20 @@ type Config struct {
 	AIProvider sdk.AIProvider     // nil = no AI analysis
 	AIBudget   *ai.Budget         // nil = no budget tracking
 	AICache    *ai.Cache          // nil = no verdict caching
+	Enricher   *enrich.Enricher   // nil = no GeoIP/ASN enrichment
 	SocketPath string             // defaults to DefaultSocketPath
 	Version    string
 	MaxIPs     int // LRU cap; 0 = DefaultMaxIPs
+}
+
+// enricherFrom converts a *enrich.Enricher into the geoLookup interface, or
+// returns nil when enricher is nil. This avoids a non-nil interface holding
+// a nil pointer (which would cause a nil dereference in Lookup calls).
+func enricherFrom(e *enrich.Enricher) geoLookup {
+	if e == nil {
+		return nil
+	}
+	return e
 }
 
 // Daemon wires collectors → parsers → aggregator → rules → decision →
@@ -78,6 +98,7 @@ type Daemon struct {
 	collectors []sdk.Collector
 	enforcer   sdk.Enforcer
 	notifier   *notify.Dispatcher
+	enricher   geoLookup // nil = enrichment disabled; set via enricherFrom()
 
 	// AI optional components; all three must be non-nil to enable AI analysis.
 	aiProvider     sdk.AIProvider
@@ -108,7 +129,11 @@ func New(dcfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: Store must not be nil")
 	}
 
-	ruleEng, err := rules.New("")
+	rulesPath := ""
+	if dcfg.Cfg != nil {
+		rulesPath = dcfg.Cfg.RulesPath
+	}
+	ruleEng, err := rules.New(rulesPath)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: rule engine: %w", err)
 	}
@@ -149,6 +174,7 @@ func New(dcfg Config) (*Daemon, error) {
 		aiProvider: dcfg.AIProvider,
 		aiBudget:   dcfg.AIBudget,
 		aiCache:    dcfg.AICache,
+		enricher:   enricherFrom(dcfg.Enricher),
 		socketPath: socketPath,
 		version:    dcfg.Version,
 		startTime:  time.Now(),
@@ -320,6 +346,7 @@ func (d *Daemon) processRaw(ctx context.Context, raw sdk.RawLine) {
 		}
 
 		verdicts = d.maybeConsultAI(ctx, ev.SourceIP, verdicts)
+		verdicts = d.maybeInjectGeoVerdict(ctx, ev.SourceIP, verdicts)
 
 		// Runtime allowlist (added via 'allow' command) is checked before decision.
 		if d.isRuntimeAllowlisted(ev.SourceIP) {
@@ -378,12 +405,16 @@ func (d *Daemon) maybeConsultAI(ctx context.Context, ip netip.Addr, verdicts []s
 		return verdicts
 	}
 
-	// Collect aggregates for all windows.
+	// Collect aggregates for all windows; populate enrichment when available.
 	now := time.Now()
 	windows := d.agg.Windows()
 	aggs := make([]sdk.Aggregate, 0, len(windows))
 	for _, w := range windows {
-		aggs = append(aggs, d.agg.Aggregate(ip, w, now))
+		a := d.agg.Aggregate(ip, w, now)
+		if d.enricher != nil {
+			a.Enrich = d.enricher.Lookup(ip)
+		}
+		aggs = append(aggs, a)
 	}
 
 	// Cache check — keyed on first (shortest) window aggregate behavior signature.
@@ -428,6 +459,59 @@ func (d *Daemon) maybeConsultAI(ctx context.Context, ip netip.Addr, verdicts []s
 	return append(verdicts, aiVerdicts...)
 }
 
+// maybeInjectGeoVerdict appends a synthetic "geo_block" verdict when the IP's
+// country or ASN matches the policy block lists.  Returns verdicts unchanged
+// when enrichment is disabled or the IP is not in any block list.
+// The injected verdict carries GeoBlockScore so it pushes the combined score
+// above the ban threshold even on first contact (no strikes needed).
+func (d *Daemon) maybeInjectGeoVerdict(ctx context.Context, ip netip.Addr, verdicts []sdk.Verdict) []sdk.Verdict {
+	if d.enricher == nil {
+		return verdicts
+	}
+	if len(d.policy.BlockCountries) == 0 && len(d.policy.BlockASNs) == 0 {
+		return verdicts
+	}
+
+	enr := d.enricher.Lookup(ip)
+
+	// Country check.
+	if enr.Country != "" {
+		for _, c := range d.policy.BlockCountries {
+			if strings.EqualFold(c, enr.Country) {
+				slog.InfoContext(ctx, "daemon: geo_block country match",
+					"ip", ip, "country", enr.Country)
+				return append(verdicts, sdk.Verdict{
+					IP:       ip,
+					Score:    config.GeoBlockScore,
+					Category: "geo_block",
+					Source:   "policy:block_countries",
+					Reason:   "blocked country: " + enr.Country,
+				})
+			}
+		}
+	}
+
+	// ASN check (policy stores "AS12345", enrichment stores uint32).
+	if enr.ASN != 0 {
+		asnStr := fmt.Sprintf("AS%d", enr.ASN)
+		for _, a := range d.policy.BlockASNs {
+			if strings.EqualFold(a, asnStr) {
+				slog.InfoContext(ctx, "daemon: geo_block ASN match",
+					"ip", ip, "asn", asnStr, "org", enr.ASNOrg)
+				return append(verdicts, sdk.Verdict{
+					IP:       ip,
+					Score:    config.GeoBlockScore,
+					Category: "geo_block",
+					Source:   "policy:block_asns",
+					Reason:   fmt.Sprintf("blocked ASN: %s (%s)", asnStr, enr.ASNOrg),
+				})
+			}
+		}
+	}
+
+	return verdicts
+}
+
 // parse returns Events from raw using the first matching parser.
 func (d *Daemon) parse(raw sdk.RawLine) ([]sdk.Event, error) {
 	for _, p := range d.parsers {
@@ -439,11 +523,16 @@ func (d *Daemon) parse(raw sdk.RawLine) ([]sdk.Event, error) {
 }
 
 // evaluateRules aggregates all windows for ip and collects triggered verdicts.
+// When an enricher is configured, each aggregate's Enrich field is populated
+// before being passed to the rule engine.
 func (d *Daemon) evaluateRules(ctx context.Context, ip netip.Addr) []sdk.Verdict {
 	now := time.Now()
 	var verdicts []sdk.Verdict
 	for _, w := range d.agg.Windows() {
 		agg := d.agg.Aggregate(ip, w, now)
+		if d.enricher != nil {
+			agg.Enrich = d.enricher.Lookup(ip)
+		}
 		verdicts = append(verdicts, d.ruleEng.Evaluate(ctx, agg)...)
 	}
 	return verdicts

@@ -15,6 +15,7 @@ import (
 	"github.com/evertramos/ezy-shield/internal/config"
 	"github.com/evertramos/ezy-shield/internal/daemon"
 	"github.com/evertramos/ezy-shield/internal/enforce"
+	"github.com/evertramos/ezy-shield/internal/enrich"
 	"github.com/evertramos/ezy-shield/internal/notify"
 	"github.com/evertramos/ezy-shield/internal/parser"
 	"github.com/evertramos/ezy-shield/internal/store"
@@ -127,9 +128,22 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		enf = enforce.New(sockPath, allowlist)
 	}
 
+	if cfg.Enforce != nil && cfg.Enforce.Cloudflare != nil {
+		cfEnf, cfErr := enforce.NewCloudflareEnforcer(ctx, cfg.Enforce.Cloudflare, parseAllowlist(policy))
+		if cfErr != nil {
+			slog.Warn("watch: cloudflare enforcer unavailable; continuing without it", "err", cfErr)
+		} else {
+			if enf != nil {
+				enf = enforce.NewMulti(enf, cfEnf)
+			} else {
+				enf = cfEnf
+			}
+		}
+	}
+
 	var disp *notify.Dispatcher
 	if cfg.Notify != nil {
-		notifiers, err := buildNotifiers(cfg.Notify, logger)
+		notifiers, sevs, err := buildNotifiers(cfg.Notify, logger)
 		if err != nil {
 			return fmt.Errorf("watch: build notifiers: %w", err)
 		}
@@ -139,7 +153,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 				dedupSec = notify.DefaultDedupWindowSec
 			}
 			disp = notify.New(notifiers, cfg.Notify.RateLimitPerMinute,
-				time.Duration(dedupSec)*time.Second, nil)
+				time.Duration(dedupSec)*time.Second, sevs)
 		}
 	}
 
@@ -148,23 +162,67 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		aiBudget   *ai.Budget
 		aiCache    *ai.Cache
 	)
-	if cfg.AI != nil && cfg.AI.APIKey.IsSet() {
+	if cfg.AI != nil {
 		allowlist := parseAllowlist(policy)
 		maxTTL := time.Duration(0)
 		if len(policy.Strikes) > 0 {
 			maxTTL = policy.Strikes[len(policy.Strikes)-1].TTL.AsDuration()
 		}
-		prov, err := ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
-		if err != nil {
-			slog.Warn("watch: AI provider unavailable; continuing without AI", "err", err)
-		} else {
-			cacheTTL := cfg.AI.CacheTTL.AsDuration()
-			if cacheTTL == 0 {
-				cacheTTL = 15 * time.Minute
+		cacheTTL := cfg.AI.CacheTTL.AsDuration()
+		if cacheTTL == 0 {
+			cacheTTL = 15 * time.Minute
+		}
+
+		if len(cfg.AI.Providers) > 0 {
+			// Multi-provider failover chain: build each provider in priority order.
+			chain, chainErr := buildAIChain(cfg.AI, allowlist, maxTTL, db)
+			if chainErr != nil {
+				slog.Warn("watch: AI chain unavailable; continuing without AI", "err", chainErr)
+			} else {
+				aiProvider = chain
+				// Chain-level budget with daily=0 (unlimited); per-provider budgets
+				// are managed inside the chain. This keeps the daemon's budget
+				// pre-check non-blocking while the chain enforces per-provider limits.
+				aiBudget = ai.NewBudget("chain", 0, db)
+				aiCache = ai.NewCache(cacheTTL)
 			}
-			aiProvider = prov
-			aiBudget = ai.NewBudget(prov.Name(), cfg.AI.TokenBudgetDaily, db)
-			aiCache = ai.NewCache(cacheTTL)
+		} else if cfg.AI.APIKey.IsSet() || cfg.AI.Provider == "ollama" {
+			// Single-provider path (backward compatible).
+			var (
+				prov    sdk.AIProvider
+				provErr error
+			)
+			switch cfg.AI.Provider {
+			case "openai":
+				prov, provErr = ai.NewOpenAIProvider(cfg.AI, allowlist, maxTTL, nil)
+			case "ollama":
+				prov, provErr = ai.NewOllamaProvider(cfg.AI, allowlist, maxTTL, nil)
+			default:
+				prov, provErr = ai.NewAnthropicProvider(cfg.AI, allowlist, maxTTL, nil)
+			}
+			if provErr != nil {
+				slog.Warn("watch: AI provider unavailable; continuing without AI", "err", provErr)
+			} else {
+				aiProvider = prov
+				aiBudget = ai.NewBudget(prov.Name(), cfg.AI.TokenBudgetDaily, db)
+				aiCache = ai.NewCache(cacheTTL)
+			}
+		}
+	}
+
+	var enricher *enrich.Enricher
+	if cfg.Enrich != nil {
+		dbPath := cfg.Enrich.DBPath
+		asnPath := cfg.Enrich.ASNPath
+		enricher = enrich.New(dbPath, asnPath)
+		if cfg.Enrich.AutoUpdate {
+			licenseKey, keyErr := cfg.Enrich.LicenseKey.Resolve()
+			if keyErr != nil {
+				slog.Warn("watch: enrich license key unavailable; auto-update disabled", "err", keyErr)
+			} else {
+				updater := enrich.NewUpdater(enricher, licenseKey, dbPath, asnPath)
+				go updater.Run(ctx)
+			}
 		}
 	}
 
@@ -179,6 +237,7 @@ func runWatch(configPath, policyPath, dbPath, socketPath string) error {
 		AIProvider: aiProvider,
 		AIBudget:   aiBudget,
 		AICache:    aiCache,
+		Enricher:   enricher,
 		SocketPath: socketPath,
 		Version:    version,
 	})
@@ -218,12 +277,68 @@ func buildCollectors(cfg *config.Config, logger *slog.Logger) []sdk.Collector {
 
 // buildNotifiers builds sdk.Notifier instances from the notify config.
 // Credentials are resolved from environment variables via SecretRef.
-func buildNotifiers(cfg *config.NotifyCfg, logger *slog.Logger) ([]sdk.Notifier, error) {
-	// Notifier construction is deferred to issue #10 implementations.
-	// Return empty slice when no notifier packages are configured yet.
+// The returned severity map keys on Notifier.Name(); a nil or absent entry means all severities.
+func buildNotifiers(cfg *config.NotifyCfg, logger *slog.Logger) ([]sdk.Notifier, map[string][]string, error) {
 	_ = logger
-	_ = cfg
-	return nil, nil
+	var notifiers []sdk.Notifier
+	severities := make(map[string][]string)
+
+	if t := cfg.Telegram; t != nil {
+		token, err := t.BotToken.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("telegram: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewTelegram(token, t.ChatIDs))
+		if len(t.Severity) > 0 {
+			severities["telegram"] = t.Severity
+		}
+	}
+
+	if e := cfg.Email; e != nil {
+		password, err := e.Password.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("email: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewEmail(e.From, e.To, e.Host, e.Port, e.Username, password, e.TLS))
+		if len(e.Severity) > 0 {
+			severities["email"] = e.Severity
+		}
+	}
+
+	if sl := cfg.Slack; sl != nil {
+		url, err := sl.WebhookURL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("slack: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewSlack(url, sl.Channel))
+		if len(sl.Severity) > 0 {
+			severities["slack"] = sl.Severity
+		}
+	}
+
+	if di := cfg.Discord; di != nil {
+		url, err := di.WebhookURL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("discord: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewDiscord(url))
+		if len(di.Severity) > 0 {
+			severities["discord"] = di.Severity
+		}
+	}
+
+	if wh := cfg.Webhook; wh != nil {
+		url, err := wh.URL.Resolve()
+		if err != nil {
+			return nil, nil, fmt.Errorf("webhook: %w", err)
+		}
+		notifiers = append(notifiers, notify.NewWebhook(url, wh.Headers))
+		if len(wh.Severity) > 0 {
+			severities["webhook"] = wh.Severity
+		}
+	}
+
+	return notifiers, severities, nil
 }
 
 // dirOf returns the directory part of path.
@@ -234,6 +349,77 @@ func dirOf(path string) string {
 		}
 	}
 	return "."
+}
+
+// buildAIChain constructs a ChainProvider from cfg.AI.Providers sorted by
+// priority ascending (1 = highest). Each entry gets its own per-provider budget.
+// Entries that fail to construct are logged and skipped; if no entries succeed
+// an error is returned.
+func buildAIChain(
+	cfg *config.AICfg,
+	allowlist []netip.Prefix,
+	maxTTL time.Duration,
+	store ai.BudgetStore,
+) (*ai.ChainProvider, error) {
+	// Sort by priority (ascending); stable so equal-priority order is config order.
+	sorted := make([]config.ProviderCfg, len(cfg.Providers))
+	copy(sorted, cfg.Providers)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && sorted[j].Priority < sorted[j-1].Priority; j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+
+	var entries []ai.ChainEntry
+	for idx, pcfg := range sorted {
+		merged := mergeProviderCfg(cfg, pcfg)
+		var (
+			prov    sdk.AIProvider
+			provErr error
+		)
+		switch pcfg.Name {
+		case "openai":
+			prov, provErr = ai.NewOpenAIProvider(merged, allowlist, maxTTL, nil)
+		case "ollama":
+			prov, provErr = ai.NewOllamaProvider(merged, allowlist, maxTTL, nil)
+		default:
+			prov, provErr = ai.NewAnthropicProvider(merged, allowlist, maxTTL, nil)
+		}
+		if provErr != nil {
+			slog.Warn("watch: AI chain: provider init failed, skipping",
+				"provider", pcfg.Name, "err", provErr)
+			continue
+		}
+		daily := pcfg.TokenBudgetDaily
+		if daily == 0 {
+			daily = cfg.TokenBudgetDaily
+		}
+		entries = append(entries, ai.ChainEntry{
+			Provider: prov,
+			Budget:   ai.NewBudget(fmt.Sprintf("%s-%d", pcfg.Name, idx), daily, store),
+		})
+	}
+
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("ai chain: no providers could be initialised")
+	}
+	return ai.NewChainProvider(entries), nil
+}
+
+// mergeProviderCfg copies the global AICfg and applies per-provider overrides.
+func mergeProviderCfg(base *config.AICfg, p config.ProviderCfg) *config.AICfg {
+	merged := *base
+	merged.Provider = p.Name
+	if p.Model != "" {
+		merged.Model = p.Model
+	}
+	if p.APIKey.IsSet() {
+		merged.APIKey = p.APIKey
+	}
+	if p.Endpoint != "" {
+		merged.Endpoint = p.Endpoint
+	}
+	return &merged
 }
 
 // parseAllowlist builds a []netip.Prefix from policy allowlist + admin_cidrs.

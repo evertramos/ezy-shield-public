@@ -14,11 +14,29 @@ import (
 type Config struct {
 	DataDir    string         `yaml:"data_dir"`
 	SocketPath string         `yaml:"socket_path"`
+	RulesPath  string         `yaml:"rules_path"`
 	Log        LogConfig      `yaml:"log"`
 	Collectors []CollectorCfg `yaml:"collectors"`
 	Enforce    *EnforceCfg    `yaml:"enforce"`
 	AI         *AICfg         `yaml:"ai"`
 	Notify     *NotifyCfg     `yaml:"notify"`
+	Enrich     *EnrichCfg     `yaml:"enrich"`
+}
+
+// EnrichCfg configures GeoIP/ASN enrichment via MaxMind MMDB databases.
+// LicenseKey must be an "env:VARNAME" reference when auto_update is true;
+// inline values are rejected at load time.
+type EnrichCfg struct {
+	// DBPath is the filesystem path to GeoLite2-Country.mmdb.
+	DBPath string `yaml:"db_path"`
+	// ASNPath is the filesystem path to GeoLite2-ASN.mmdb.
+	ASNPath string `yaml:"asn_path"`
+	// AutoUpdate enables weekly download of fresh MMDB files from MaxMind.
+	// Requires license_key to be set.
+	AutoUpdate bool `yaml:"auto_update"`
+	// LicenseKey is the MaxMind account license key used for GeoLite2 downloads.
+	// Must be an "env:VARNAME" reference; inline values are rejected.
+	LicenseKey SecretRef `yaml:"license_key"`
 }
 
 // NotifyCfg configures notification channels.
@@ -32,6 +50,36 @@ type NotifyCfg struct {
 	DedupWindowSec int          `yaml:"dedup_window_sec"`
 	Telegram       *TelegramCfg `yaml:"telegram"`
 	Email          *EmailCfg    `yaml:"email"`
+	Slack          *SlackCfg    `yaml:"slack"`
+	Discord        *DiscordCfg  `yaml:"discord"`
+	Webhook        *WebhookCfg  `yaml:"webhook"`
+}
+
+// SlackCfg configures the Slack incoming webhook notification channel.
+// WebhookURL must be an "env:VARNAME" reference; inline values are rejected.
+type SlackCfg struct {
+	WebhookURL SecretRef `yaml:"webhook_url"`
+	// Channel overrides the default channel configured in the Slack app (e.g. "#security").
+	// Leave empty to use the app default.
+	Channel  string   `yaml:"channel"`
+	Severity []string `yaml:"severity"`
+}
+
+// DiscordCfg configures the Discord webhook notification channel.
+// WebhookURL must be an "env:VARNAME" reference; inline values are rejected.
+type DiscordCfg struct {
+	WebhookURL SecretRef `yaml:"webhook_url"`
+	Severity   []string  `yaml:"severity"`
+}
+
+// WebhookCfg configures a generic HTTP webhook notification channel.
+// URL must be an "env:VARNAME" reference; inline values are rejected.
+// Headers values are passed verbatim on every request; use them for bearer tokens
+// or API keys (values must come from environment variables, not inline config).
+type WebhookCfg struct {
+	URL      SecretRef         `yaml:"url"`
+	Headers  map[string]string `yaml:"headers"`
+	Severity []string          `yaml:"severity"`
 }
 
 // TelegramCfg configures the Telegram Bot notification channel.
@@ -77,26 +125,56 @@ type CollectorCfg struct {
 	Parser string `yaml:"parser"`
 }
 
-// EnforceCfg configures local enforcement backends.
+// EnforceCfg configures local and edge enforcement backends.
 type EnforceCfg struct {
-	NFTables *NFTablesCfg `yaml:"nftables"`
+	NFTables   *NFTablesCfg   `yaml:"nftables"`
+	Cloudflare *CloudflareCfg `yaml:"cloudflare"`
 }
 
 // NFTablesCfg holds nftables enforcer settings.
 type NFTablesCfg struct {
-	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield/enforcer.sock
+	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield-enforcer/enforcer.sock
 	Table  string `yaml:"table"`
 	Set    string `yaml:"set"`
 }
 
+// CloudflareCfg holds Cloudflare edge enforcer settings.
+// APIToken must be an "env:VARNAME" reference; inline values are rejected.
+// Scope the token to Firewall:edit on each listed zone (least-privilege).
+type CloudflareCfg struct {
+	APIToken SecretRef `yaml:"api_token"`
+	ZoneIDs  []string  `yaml:"zone_ids"`
+	// Action is the rule mode: "block" (default), "challenge", or "js_challenge".
+	Action string `yaml:"action"`
+}
+
+// ProviderCfg describes one provider entry in a failover chain.
+// Per-entry fields override the parent AICfg values when non-zero.
+// APIKey must be an "env:VARNAME" reference; inline values are rejected.
+type ProviderCfg struct {
+	Name             string    `yaml:"name"`
+	Priority         int       `yaml:"priority"`
+	Model            string    `yaml:"model"`
+	APIKey           SecretRef `yaml:"api_key"`
+	Endpoint         string    `yaml:"endpoint"`
+	TokenBudgetDaily int       `yaml:"token_budget_daily"`
+}
+
 // AICfg holds AI provider settings.
+// Use the single-provider form (provider: name, api_key: env:VAR) or the
+// multi-provider form (providers: [{name:, priority:, ...}]).
+// When both are present, providers takes precedence.
 // APIKey must be an "env:VARNAME" reference; inline values are rejected at load time.
 type AICfg struct {
-	Provider         string    `yaml:"provider"`
-	APIKey           SecretRef `yaml:"api_key"`
-	AmbiguousBand    [2]int    `yaml:"ambiguous_band"`
-	TokenBudgetDaily int       `yaml:"token_budget_daily"`
-	CacheTTL         Duration  `yaml:"cache_ttl"`
+	Provider string    `yaml:"provider"`
+	Model    string    `yaml:"model"`
+	APIKey   SecretRef `yaml:"api_key"`
+	// Endpoint is the base URL for the AI provider; used by ollama (default http://localhost:11434).
+	Endpoint         string        `yaml:"endpoint"`
+	AmbiguousBand    [2]int        `yaml:"ambiguous_band"`
+	TokenBudgetDaily int           `yaml:"token_budget_daily"`
+	CacheTTL         Duration      `yaml:"cache_ttl"`
+	Providers        []ProviderCfg `yaml:"providers"`
 }
 
 // LoadConfig reads and strictly validates the config.yaml at path.
@@ -142,9 +220,52 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("enforce.nftables: %w", err)
 		}
 	}
+	if c.Enforce != nil && c.Enforce.Cloudflare != nil {
+		if err := validateCloudflare(*c.Enforce.Cloudflare); err != nil {
+			return fmt.Errorf("enforce.cloudflare: %w", err)
+		}
+	}
 	if c.Notify != nil {
 		if err := validateNotify(c.Notify); err != nil {
 			return fmt.Errorf("notify: %w", err)
+		}
+	}
+	if c.AI != nil {
+		if err := validateAI(c.AI); err != nil {
+			return fmt.Errorf("ai: %w", err)
+		}
+	}
+	if c.Enrich != nil {
+		if err := validateEnrich(c.Enrich); err != nil {
+			return fmt.Errorf("enrich: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateEnrich(e *EnrichCfg) error {
+	if e.AutoUpdate && !e.LicenseKey.IsSet() {
+		return fmt.Errorf("'license_key' is required when auto_update is true")
+	}
+	return nil
+}
+
+var validProviderNames = map[string]bool{
+	"anthropic": true,
+	"openai":    true,
+	"ollama":    true,
+}
+
+func validateAI(ai *AICfg) error {
+	for i, p := range ai.Providers {
+		if p.Name == "" {
+			return fmt.Errorf("ai.providers[%d]: 'name' is required", i)
+		}
+		if !validProviderNames[p.Name] {
+			return fmt.Errorf("ai.providers[%d]: unknown provider %q (must be anthropic|openai|ollama)", i, p.Name)
+		}
+		if p.Priority < 0 {
+			return fmt.Errorf("ai.providers[%d]: priority must be >= 0", i)
 		}
 	}
 	return nil
@@ -176,6 +297,28 @@ func validateCollector(col CollectorCfg, idx int) error {
 	}
 	if col.Parser != "" && !validParserNames[col.Parser] {
 		return fmt.Errorf("collectors[%d]: invalid parser %q (must be nginx|ssh)", idx, col.Parser)
+	}
+	return nil
+}
+
+var validCFActions = map[string]bool{
+	"block": true, "challenge": true, "js_challenge": true,
+}
+
+func validateCloudflare(cf CloudflareCfg) error {
+	if !cf.APIToken.IsSet() {
+		return fmt.Errorf("'api_token' is required")
+	}
+	if len(cf.ZoneIDs) == 0 {
+		return fmt.Errorf("at least one 'zone_ids' entry is required")
+	}
+	for i, z := range cf.ZoneIDs {
+		if z == "" {
+			return fmt.Errorf("zone_ids[%d]: must not be empty", i)
+		}
+	}
+	if cf.Action != "" && !validCFActions[cf.Action] {
+		return fmt.Errorf("'action' must be block|challenge|js_challenge, got %q", cf.Action)
 	}
 	return nil
 }
@@ -234,6 +377,36 @@ func validateNotify(n *NotifyCfg) error {
 		for i, s := range e.Severity {
 			if !validSeverities[s] {
 				return fmt.Errorf("email.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if sl := n.Slack; sl != nil {
+		if !sl.WebhookURL.IsSet() {
+			return fmt.Errorf("slack: 'webhook_url' is required")
+		}
+		for i, s := range sl.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("slack.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if di := n.Discord; di != nil {
+		if !di.WebhookURL.IsSet() {
+			return fmt.Errorf("discord: 'webhook_url' is required")
+		}
+		for i, s := range di.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("discord.severity[%d]: %q is not one of info|warn|critical", i, s)
+			}
+		}
+	}
+	if wh := n.Webhook; wh != nil {
+		if !wh.URL.IsSet() {
+			return fmt.Errorf("webhook: 'url' is required")
+		}
+		for i, s := range wh.Severity {
+			if !validSeverities[s] {
+				return fmt.Errorf("webhook.severity[%d]: %q is not one of info|warn|critical", i, s)
 			}
 		}
 	}
