@@ -122,6 +122,11 @@ func runInitWizard(cmd *cobra.Command, configDir string, yes, skipSystem bool) e
 		return fmt.Errorf("init requires root — re-run with sudo or as root")
 	}
 
+	var sc *bufio.Scanner
+	if !yes {
+		sc = bufio.NewScanner(os.Stdin)
+	}
+
 	// ── 1. Detect environment ─────────────────────────────────────────────
 	p.println("\n[1/5] Detecting environment...")
 
@@ -134,7 +139,18 @@ func runInitWizard(cmd *cobra.Command, configDir string, yes, skipSystem bool) e
 	if state.nftPath != "" {
 		p.printf("  nftables:     %s\n", state.nftPath)
 	} else {
-		p.println("  nftables:     NOT FOUND — install: apt install nftables")
+		p.println("  nftables:     not found")
+		if !skipSystem {
+			if p.err != nil {
+				return fmt.Errorf("writing output: %w", p.err)
+			}
+			state.nftPath = offerInstallNFT(sc, yes, p.w)
+			if state.nftPath != "" {
+				p.printf("  nftables:     %s (installed)\n", state.nftPath)
+			} else {
+				p.println("  nftables:     skipped — only dry-run and edge enforcement will work")
+			}
+		}
 	}
 
 	state.allContainers = detectDockerContainers()
@@ -173,10 +189,6 @@ func runInitWizard(cmd *cobra.Command, configDir string, yes, skipSystem bool) e
 		return fmt.Errorf("writing output: %w", p.err)
 	}
 
-	var sc *bufio.Scanner
-	if !yes {
-		sc = bufio.NewScanner(os.Stdin)
-	}
 	askQuestions(sc, state, yes)
 
 	// ── 3. Write config files ─────────────────────────────────────────────
@@ -403,10 +415,12 @@ func writeGeneratedConfig(path string, state *wizardState) error {
 		}
 	}
 
-	b.WriteString("enforce:\n  nftables:\n")
-	fmt.Fprintf(&b, "    socket: %s\n", enforcerSockPath)
-	b.WriteString("    table: inet ezyshield\n")
-	b.WriteString("    set: blocked\n")
+	if state.nftPath != "" {
+		b.WriteString("enforce:\n  nftables:\n")
+		fmt.Fprintf(&b, "    socket: %s\n", enforcerSockPath)
+		b.WriteString("    table: inet ezyshield\n")
+		b.WriteString("    set: blocked\n")
+	}
 
 	if state.enableAI && state.aiProvider != "" {
 		b.WriteString("ai:\n")
@@ -558,6 +572,91 @@ func checkRecentDetections() int {
 		return 0
 	}
 	return strings.Count(string(out), "dry_ban")
+}
+
+// ── nftables install offer ───────────────────────────────────────────────────
+
+// detectPkgManager returns the first available package manager binary path,
+// checking apt-get, dnf, pacman, and zypper in that order.
+func detectPkgManager() string {
+	for _, pm := range []string{"apt-get", "dnf", "pacman", "zypper"} {
+		if p, err := exec.LookPath(pm); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// installNFTPackage runs the appropriate non-interactive install command for
+// the given package manager binary (full path or base name).
+func installNFTPackage(pm string) error {
+	base := filepath.Base(pm)
+	var args []string
+	switch base {
+	case "apt-get":
+		args = []string{"-y", "install", "nftables"}
+	case "dnf":
+		args = []string{"-y", "install", "nftables"}
+	case "pacman":
+		args = []string{"-S", "--noconfirm", "nftables"}
+	case "zypper":
+		args = []string{"--non-interactive", "install", "nftables"}
+	default:
+		return fmt.Errorf("unsupported package manager: %s", base)
+	}
+	return runSysCmd(pm, args...)
+}
+
+// offerInstallNFT prompts the user (or auto-accepts when yes=true) to install
+// nftables. Returns the detected nft binary path after a successful install,
+// or "" if the user declined or the install failed.
+func offerInstallNFT(sc *bufio.Scanner, yes bool, out io.Writer) string {
+	pm := detectPkgManager()
+	if pm == "" {
+		//nolint:errcheck // best-effort console output; write errors handled by caller's wPrinter
+		fmt.Fprintln(out, "\n  ⚠  nftables not found and no supported package manager detected (apt-get/dnf/pacman/zypper).")
+		//nolint:errcheck
+		fmt.Fprintln(out, "     Install nftables manually, then re-run init.")
+		return ""
+	}
+
+	doInstall := yes
+	if !yes {
+		//nolint:errcheck
+		fmt.Fprint(out, "\n  ⚠  nftables not found.\n")
+		//nolint:errcheck
+		fmt.Fprint(out, "  EzyShield requires nftables for local IP blocking.\n")
+		//nolint:errcheck
+		fmt.Fprintf(out, "  Install now via %s? [Y/n]: ", filepath.Base(pm))
+		if sc != nil && sc.Scan() {
+			lower := strings.ToLower(strings.TrimSpace(sc.Text()))
+			doInstall = lower == "" || lower == "y" || lower == "yes"
+		} else {
+			doInstall = true // EOF → default Y
+		}
+	}
+
+	if !doInstall {
+		return ""
+	}
+
+	//nolint:errcheck
+	fmt.Fprintf(out, "  Installing nftables via %s...\n", filepath.Base(pm))
+	if err := installNFTPackage(pm); err != nil {
+		//nolint:errcheck
+		fmt.Fprintf(out, "  ⚠  Install failed: %v\n", err)
+		return ""
+	}
+
+	if err := runSysCmd("systemctl", "enable", "--now", "nftables"); err != nil {
+		//nolint:errcheck
+		fmt.Fprintf(out, "  ⚠  Could not enable nftables.service: %v\n", err)
+	} else {
+		//nolint:errcheck
+		fmt.Fprintln(out, "  nftables.service: enabled and started")
+	}
+
+	return detectNFT()
 }
 
 // ── Environment detection ────────────────────────────────────────────────────
