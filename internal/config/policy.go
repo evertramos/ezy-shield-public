@@ -183,9 +183,6 @@ func parseASN(s string) (uint32, error) {
 			return 0, fmt.Errorf("ASN %q number exceeds uint32 max", s)
 		}
 	}
-	if len(s) == 2 {
-		return 0, fmt.Errorf("ASN %q must be in the form AS<number>", s)
-	}
 	return uint32(n), nil //nolint:gosec // validated above
 }
 
