@@ -174,8 +174,8 @@ func (p *OpenAIProvider) callOnce(ctx context.Context, prompt string) ([]sdk.Ver
 	if resp.StatusCode == http.StatusTooManyRequests {
 		rle := &openaiRateLimitError{}
 		if s := resp.Header.Get("Retry-After"); s != "" {
-			rle.hasExplicitDelay = true
 			if secs, parseErr := strconv.Atoi(s); parseErr == nil {
+				rle.hasExplicitDelay = true
 				rle.retryAfter = time.Duration(secs) * time.Second
 			}
 		}
