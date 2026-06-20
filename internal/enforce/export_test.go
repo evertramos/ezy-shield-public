@@ -1,6 +1,7 @@
 package enforce
 
 import (
+	"context"
 	"net/netip"
 	"time"
 )
@@ -31,6 +32,14 @@ func NewCFEnforcerWithExprMax(token, baseURL string, zoneIDs []string, exprMax i
 // debounce interval for testing batched-push behaviour.
 func NewCFEnforcerWithDebounce(token, baseURL string, zoneIDs []string, debounce time.Duration) *CloudflareEnforcer {
 	e := newCFEnforcerForTest(token, baseURL, zoneIDs)
+	e.debounceInterval = debounce
+	return e
+}
+
+// NewCFEnforcerWithDebounceAndCtx constructs a CloudflareEnforcer with a custom
+// debounce interval and a service context, for testing context-cancellation behaviour.
+func NewCFEnforcerWithDebounceAndCtx(ctx context.Context, token, baseURL string, zoneIDs []string, debounce time.Duration) *CloudflareEnforcer {
+	e := newCFEnforcerForTestWithCtx(ctx, token, baseURL, zoneIDs)
 	e.debounceInterval = debounce
 	return e
 }
