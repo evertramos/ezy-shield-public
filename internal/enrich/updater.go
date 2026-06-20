@@ -107,6 +107,10 @@ func (u *Updater) downloadEdition(ctx context.Context, edition, destPath string)
 // extractMMDB reads a tar.gz stream and writes the first .mmdb entry to destPath
 // using an atomic rename (write to .tmp then rename). Size is capped at maxMMDBBytes.
 func extractMMDB(r io.Reader, destPath string) error {
+	return extractMMDBWithLimit(r, destPath, maxMMDBBytes)
+}
+
+func extractMMDBWithLimit(r io.Reader, destPath string, limit int64) error {
 	gr, err := gzip.NewReader(r)
 	if err != nil {
 		return fmt.Errorf("gzip reader: %w", err)
@@ -137,10 +141,20 @@ func extractMMDB(r io.Reader, destPath string) error {
 			return fmt.Errorf("create tmp: %w", err)
 		}
 
-		if _, err := io.Copy(f, io.LimitReader(tr, maxMMDBBytes)); err != nil {
+		n, err := io.Copy(f, io.LimitReader(tr, limit))
+		if err != nil {
 			_ = f.Close()
 			_ = os.Remove(tmp)
 			return fmt.Errorf("write: %w", err)
+		}
+		// Detect silent truncation: if we consumed the full limit, probe for more.
+		if n == limit {
+			var probe [1]byte
+			if nr, _ := tr.Read(probe[:]); nr > 0 {
+				_ = f.Close()
+				_ = os.Remove(tmp)
+				return fmt.Errorf("mmdb exceeds %d MiB size limit", limit>>20)
+			}
 		}
 		if err := f.Close(); err != nil {
 			_ = os.Remove(tmp)
