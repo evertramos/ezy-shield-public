@@ -3,7 +3,7 @@ package configs
 
 import "embed"
 
-// FS contains the embedded example config.yaml, policy.yaml, and rules.yaml templates.
+// FS contains the embedded config.yaml, policy.yaml, rules.yaml templates and systemd units.
 //
-//go:embed config.yaml policy.yaml rules.yaml
+//go:embed config.yaml policy.yaml rules.yaml systemd
 var FS embed.FS
