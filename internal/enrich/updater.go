@@ -82,13 +82,16 @@ func (u *Updater) downloadEdition(ctx context.Context, edition, destPath string)
 	dlCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 
-	// MaxMind's documented GeoLite2 download endpoint; key is in the HTTPS URL only.
-	url := mmdbBaseURL + "?edition_id=" + edition + "&license_key=" + u.licenseKey + "&suffix=tar.gz"
-
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, url, nil)
+	// Build URL with proper encoding so the license key never leaks in error messages.
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, mmdbBaseURL, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
+	q := req.URL.Query()
+	q.Set("edition_id", edition)
+	q.Set("license_key", u.licenseKey)
+	q.Set("suffix", "tar.gz")
+	req.URL.RawQuery = q.Encode()
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
