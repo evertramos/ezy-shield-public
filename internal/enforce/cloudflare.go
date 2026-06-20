@@ -90,15 +90,17 @@ type CloudflareEnforcer struct {
 	baseURL          string
 	limiter          *cfRateLimiter
 	allowlist        []netip.Prefix
-	debounceInterval time.Duration // 0 = push synchronously (test mode)
-	exprMax          int           // max expression bytes; 0 uses cfExprMax
+	debounceInterval time.Duration   // 0 = push synchronously (test mode)
+	exprMax          int             // max expression bytes; 0 uses cfExprMax
+	svcCtx           context.Context // service lifetime context for background debounce flushes
 
 	zmu   sync.Mutex
 	zones map[string]*zoneState
 }
 
 // NewCloudflareEnforcer constructs a CloudflareEnforcer from cfg.
-func NewCloudflareEnforcer(cfg *config.CloudflareCfg, allowlist []netip.Prefix) (*CloudflareEnforcer, error) {
+// ctx is the service lifetime context; background debounce flushes are bounded by it.
+func NewCloudflareEnforcer(ctx context.Context, cfg *config.CloudflareCfg, allowlist []netip.Prefix) (*CloudflareEnforcer, error) {
 	token, err := cfg.APIToken.Resolve()
 	if err != nil {
 		return nil, fmt.Errorf("enforce/cloudflare: resolve api_token: %w", err)
@@ -118,12 +120,17 @@ func NewCloudflareEnforcer(cfg *config.CloudflareCfg, allowlist []netip.Prefix) 
 		debounceInterval: cfDebounceTime,
 		exprMax:          cfExprMax,
 		zones:            make(map[string]*zoneState),
+		svcCtx:           ctx,
 	}, nil
 }
 
 // newCFEnforcerForTest constructs an enforcer pointed at a test base URL with
 // synchronous push (debounceInterval=0) and no rate limiting.
 func newCFEnforcerForTest(token, baseURL string, zoneIDs []string) *CloudflareEnforcer {
+	return newCFEnforcerForTestWithCtx(context.Background(), token, baseURL, zoneIDs)
+}
+
+func newCFEnforcerForTestWithCtx(ctx context.Context, token, baseURL string, zoneIDs []string) *CloudflareEnforcer {
 	return &CloudflareEnforcer{
 		client:           &http.Client{Timeout: 5 * time.Second},
 		token:            token,
@@ -134,6 +141,7 @@ func newCFEnforcerForTest(token, baseURL string, zoneIDs []string) *CloudflareEn
 		debounceInterval: 0,                      // synchronous push
 		exprMax:          cfExprMax,
 		zones:            make(map[string]*zoneState),
+		svcCtx:           ctx,
 	}
 }
 
@@ -230,7 +238,12 @@ func (e *CloudflareEnforcer) scheduleFlush(ctx context.Context, zone string, z *
 		z.timer.Stop()
 	}
 	z.timer = time.AfterFunc(e.debounceInterval, func() {
-		if err := e.pushZone(context.Background(), zone, z); err != nil {
+		if e.svcCtx.Err() != nil {
+			return // service is shutting down; skip the flush
+		}
+		flushCtx, cancel := context.WithTimeout(e.svcCtx, 30*time.Second)
+		defer cancel()
+		if err := e.pushZone(flushCtx, zone, z); err != nil {
 			slog.Error("enforce/cloudflare: debounced push failed", "zone", zone, "err", err)
 		}
 	})

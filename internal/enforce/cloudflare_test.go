@@ -660,6 +660,23 @@ func TestCFBan_Debounce_BatchesPushes(t *testing.T) {
 	}
 }
 
+func TestCFBan_Debounce_ContextCancelSkipsFlush(t *testing.T) {
+	mock, ts := newMockCFServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	e := enforce.NewCFEnforcerWithDebounceAndCtx(ctx, "tok", ts.URL, []string{"zone1"}, 50*time.Millisecond)
+
+	if err := e.Ban(context.Background(), sdk.Target{IP: netip.MustParseAddr("9.9.9.9")}); err != nil {
+		t.Fatalf("Ban: %v", err)
+	}
+	// Cancel the service context before the debounce timer fires.
+	cancel()
+	time.Sleep(120 * time.Millisecond)
+
+	if mock.ruleCount() != 0 {
+		t.Errorf("expected 0 CF rules after service context cancel, got %d", mock.ruleCount())
+	}
+}
+
 // ── Name test ─────────────────────────────────────────────────────────────────
 
 func TestCFName(t *testing.T) {
