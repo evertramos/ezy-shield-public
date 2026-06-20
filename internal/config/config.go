@@ -132,7 +132,7 @@ type EnforceCfg struct {
 
 // NFTablesCfg holds nftables enforcer settings.
 type NFTablesCfg struct {
-	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield/enforcer.sock
+	Socket string `yaml:"socket"` // unix socket path; default /run/ezyshield-enforcer/enforcer.sock
 	Table  string `yaml:"table"`
 	Set    string `yaml:"set"`
 }

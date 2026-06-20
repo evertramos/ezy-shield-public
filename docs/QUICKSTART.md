@@ -98,14 +98,14 @@ Tipos disponíveis:
 ```yaml
 enforce:
   nftables:
-    socket: /run/ezyshield/enforcer.sock   # default; omit to use default path
+    socket: /run/ezyshield-enforcer/enforcer.sock   # default; omit to use default path
     table: inet ezyshield
     set: blocked
 ```
 
 Para ativar o enforcement local via nftables:
 
-1. Certifique-se de que o helper privilegiado (`ezyshield-enforcer`) está rodando e escutando no socket unix configurado (padrão: `/run/ezyshield/enforcer.sock`).
+1. Certifique-se de que o helper privilegiado (`ezyshield-enforcer`) está rodando e escutando no socket unix configurado (padrão: `/run/ezyshield-enforcer/enforcer.sock`).
 2. Adicione a seção `enforce.nftables` ao `config.yaml` (como acima).
 3. Defina `armed: true` em `policy.yaml`.
 4. Inicie o daemon: `ezyshield watch`.

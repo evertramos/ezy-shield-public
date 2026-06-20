@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultSocketPath is the unix socket used by the enforcer helper.
-const DefaultSocketPath = "/run/ezyshield/enforcer.sock"
+const DefaultSocketPath = "/run/ezyshield-enforcer/enforcer.sock"
 
 // NftablesEnforcer sends ban/unban/sync commands to the privileged
 // ezyshield-enforcer helper over a unix socket (JSON lines).
