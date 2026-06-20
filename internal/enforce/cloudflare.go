@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +19,15 @@ import (
 )
 
 const (
-	cfBaseURL    = "https://api.cloudflare.com/client/v4"
-	cfNotePrefix = "ezyshield"
-	cfMaxRPS     = 4.0 // 1200 req/5 min = 4 req/s
+	cfBaseURL      = "https://api.cloudflare.com/client/v4"
+	cfMaxRPS       = 4.0 // 1200 req/5 min = 4 req/s
+	cfRulePhase    = "http_request_firewall_custom"
+	cfDescBase     = "ezyshield-blocklist"
+	cfExprMax      = 3900 // split rule when expression would exceed this byte count
+	cfDebounceTime = 5 * time.Second
 )
 
 // cfRateLimiter enforces a minimum interval between outbound API calls.
-// It is stdlib-only: no external rate-limit package needed for 4 req/s.
 type cfRateLimiter struct {
 	mu       sync.Mutex
 	last     time.Time
@@ -57,21 +60,44 @@ func (r *cfRateLimiter) wait(ctx context.Context) error {
 	}
 }
 
-// CloudflareEnforcer bans/unbans IPs via Cloudflare IP Access Rules API.
-// It operates on every configured zone ID. The API token is resolved from
-// the SecretRef at construction time and is never logged.
+// zoneState tracks the desired IP set and CF identifiers for one zone.
+type zoneState struct {
+	mu         sync.Mutex
+	discovered bool              // true after first CF discovery query
+	rulesetID  string            // empty until discovered or created
+	ruleIDs    map[string]string // description → CF rule ID
+	ips        map[string]struct{}
+	timer      *time.Timer
+}
+
+func newZoneState() *zoneState {
+	return &zoneState{
+		ruleIDs: make(map[string]string),
+		ips:     make(map[string]struct{}),
+	}
+}
+
+// CloudflareEnforcer maintains a single WAF Custom Rule per zone (phase=http_request_firewall_custom)
+// containing all blocked IPs in one expression: (ip.src in {ip1 ip2 cidr3}).
+// When the expression exceeds cfExprMax bytes (~200 IPs), additional rules are created
+// with descriptions ezyshield-blocklist-2, ezyshield-blocklist-3, …
+// The API token is resolved once at construction time and never appears in logs or errors.
 type CloudflareEnforcer struct {
-	client    *http.Client
-	token     string // resolved once at New; never appear in logs or errors
-	zoneIDs   []string
-	action    string // "block" (default), "challenge", "js_challenge"
-	baseURL   string // overridden in tests via newCFEnforcerForTest
-	limiter   *cfRateLimiter
-	allowlist []netip.Prefix
+	client           *http.Client
+	token            string // never logged or included in error messages
+	zoneIDs          []string
+	action           string
+	baseURL          string
+	limiter          *cfRateLimiter
+	allowlist        []netip.Prefix
+	debounceInterval time.Duration // 0 = push synchronously (test mode)
+	exprMax          int           // max expression bytes; 0 uses cfExprMax
+
+	zmu   sync.Mutex
+	zones map[string]*zoneState
 }
 
 // NewCloudflareEnforcer constructs a CloudflareEnforcer from cfg.
-// Returns an error if the token env var is absent or cfg is missing zone_ids.
 func NewCloudflareEnforcer(cfg *config.CloudflareCfg, allowlist []netip.Prefix) (*CloudflareEnforcer, error) {
 	token, err := cfg.APIToken.Resolve()
 	if err != nil {
@@ -82,35 +108,41 @@ func NewCloudflareEnforcer(cfg *config.CloudflareCfg, allowlist []netip.Prefix) 
 		action = "block"
 	}
 	return &CloudflareEnforcer{
-		client:    &http.Client{Timeout: 10 * time.Second},
-		token:     token,
-		zoneIDs:   cfg.ZoneIDs,
-		action:    action,
-		baseURL:   cfBaseURL,
-		limiter:   newCFRateLimiter(cfMaxRPS),
-		allowlist: allowlist,
+		client:           &http.Client{Timeout: 10 * time.Second},
+		token:            token,
+		zoneIDs:          cfg.ZoneIDs,
+		action:           action,
+		baseURL:          cfBaseURL,
+		limiter:          newCFRateLimiter(cfMaxRPS),
+		allowlist:        allowlist,
+		debounceInterval: cfDebounceTime,
+		exprMax:          cfExprMax,
+		zones:            make(map[string]*zoneState),
 	}, nil
 }
 
-// newCFEnforcerForTest constructs an enforcer pointed at a test base URL.
-// The token is passed directly (already resolved) to avoid env-var wiring in tests.
+// newCFEnforcerForTest constructs an enforcer pointed at a test base URL with
+// synchronous push (debounceInterval=0) and no rate limiting.
 func newCFEnforcerForTest(token, baseURL string, zoneIDs []string) *CloudflareEnforcer {
 	return &CloudflareEnforcer{
-		client:  &http.Client{Timeout: 5 * time.Second},
-		token:   token,
-		zoneIDs: zoneIDs,
-		action:  "block",
-		baseURL: baseURL,
-		limiter: newCFRateLimiter(1000), // no throttle in tests
+		client:           &http.Client{Timeout: 5 * time.Second},
+		token:            token,
+		zoneIDs:          zoneIDs,
+		action:           "block",
+		baseURL:          baseURL,
+		limiter:          newCFRateLimiter(1000), // no throttle in tests
+		debounceInterval: 0,                      // synchronous push
+		exprMax:          cfExprMax,
+		zones:            make(map[string]*zoneState),
 	}
 }
 
 // Name implements sdk.Enforcer.
 func (e *CloudflareEnforcer) Name() string { return "cloudflare" }
 
-// Ban adds a block rule for the target IP/CIDR to every configured zone.
-// Returns an error without contacting the API if the target is allowlisted.
-// ASN/Country targets are not supported and return an error.
+// Ban adds the target IP/CIDR to every configured zone's ezyshield WAF rule.
+// Returns an error without touching the API if the target is allowlisted.
+// ASN/Country targets are not supported.
 func (e *CloudflareEnforcer) Ban(ctx context.Context, t sdk.Target) error {
 	if e.isAllowlisted(t) {
 		k, _ := targetKey(t)
@@ -121,29 +153,37 @@ func (e *CloudflareEnforcer) Ban(ctx context.Context, t sdk.Target) error {
 		return fmt.Errorf("enforce/cloudflare Ban: %w", err)
 	}
 	for _, zone := range e.zoneIDs {
-		if err := e.banZone(ctx, zone, ip); err != nil {
+		z := e.getOrCreateZone(zone)
+		z.mu.Lock()
+		z.ips[ip] = struct{}{}
+		z.mu.Unlock()
+		if err := e.scheduleFlush(ctx, zone, z); err != nil {
 			return fmt.Errorf("enforce/cloudflare Ban zone %s: %w", zone, err)
 		}
 	}
 	return nil
 }
 
-// Unban removes ezyshield-managed block rules for the target from all zones.
+// Unban removes the target IP/CIDR from every zone's ezyshield WAF rule.
 func (e *CloudflareEnforcer) Unban(ctx context.Context, t sdk.Target) error {
 	ip, err := targetKey(t)
 	if err != nil {
 		return fmt.Errorf("enforce/cloudflare Unban: %w", err)
 	}
 	for _, zone := range e.zoneIDs {
-		if err := e.unbanZone(ctx, zone, ip); err != nil {
+		z := e.getOrCreateZone(zone)
+		z.mu.Lock()
+		delete(z.ips, ip)
+		z.mu.Unlock()
+		if err := e.scheduleFlush(ctx, zone, z); err != nil {
 			return fmt.Errorf("enforce/cloudflare Unban zone %s: %w", zone, err)
 		}
 	}
 	return nil
 }
 
-// Sync reconciles each zone's ezyshield-managed rules with the desired set.
-// Allowlisted targets in want are silently skipped.
+// Sync replaces each zone's ezyshield blocklist with exactly the given targets.
+// Allowlisted targets are silently skipped. Push is always synchronous.
 func (e *CloudflareEnforcer) Sync(ctx context.Context, want []sdk.Target) error {
 	wantSet := make(map[string]struct{}, len(want))
 	for _, t := range want {
@@ -158,173 +198,391 @@ func (e *CloudflareEnforcer) Sync(ctx context.Context, want []sdk.Target) error 
 		wantSet[k] = struct{}{}
 	}
 	for _, zone := range e.zoneIDs {
-		if err := e.syncZone(ctx, zone, wantSet); err != nil {
+		z := e.getOrCreateZone(zone)
+		z.mu.Lock()
+		// Copy wantSet so concurrent Ban calls can safely modify z.ips later.
+		ipsCopy := make(map[string]struct{}, len(wantSet))
+		for k := range wantSet {
+			ipsCopy[k] = struct{}{}
+		}
+		z.ips = ipsCopy
+		if z.timer != nil {
+			z.timer.Stop()
+			z.timer = nil
+		}
+		z.mu.Unlock()
+		if err := e.pushZone(ctx, zone, z); err != nil {
 			return fmt.Errorf("enforce/cloudflare Sync zone %s: %w", zone, err)
 		}
 	}
 	return nil
 }
 
-// ── zone-level helpers ──────────────────────────────────────────────────────
-
-func (e *CloudflareEnforcer) banZone(ctx context.Context, zone, ip string) error {
-	body, err := json.Marshal(cfCreateRuleReq{
-		Mode: e.action,
-		Configuration: cfConfiguration{
-			Target: cfTarget(ip),
-			Value:  ip,
-		},
-		Notes: cfNotePrefix + ": " + ip,
+// scheduleFlush either pushes immediately (debounceInterval==0) or resets
+// a per-zone debounce timer so that rapid Ban/Unban calls are coalesced
+// into a single CF API push after cfDebounceTime of silence.
+func (e *CloudflareEnforcer) scheduleFlush(ctx context.Context, zone string, z *zoneState) error {
+	if e.debounceInterval == 0 {
+		return e.pushZone(ctx, zone, z)
+	}
+	z.mu.Lock()
+	if z.timer != nil {
+		z.timer.Stop()
+	}
+	z.timer = time.AfterFunc(e.debounceInterval, func() {
+		if err := e.pushZone(context.Background(), zone, z); err != nil {
+			slog.Error("enforce/cloudflare: debounced push failed", "zone", zone, "err", err)
+		}
 	})
-	if err != nil {
-		return fmt.Errorf("marshal ban request: %w", err)
-	}
-	if err := e.limiter.wait(ctx); err != nil {
-		return err
-	}
-	url := fmt.Sprintf("%s/zones/%s/firewall/access_rules/rules", e.baseURL, zone)
-	resp, err := e.doRequest(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close() //nolint:errcheck
-	var out cfWriteResp
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return fmt.Errorf("decode ban response: %w", err)
-	}
-	if !out.Success {
-		return fmt.Errorf("cloudflare API error: %s", cfErrMsg(out.Errors))
-	}
-	slog.InfoContext(ctx, "enforce/cloudflare: banned", "zone", zone, "ip", ip)
+	z.mu.Unlock()
 	return nil
 }
 
-func (e *CloudflareEnforcer) unbanZone(ctx context.Context, zone, ip string) error {
-	rules, err := e.listRulesForIP(ctx, zone, ip)
-	if err != nil {
-		return err
+// pushZone builds expressions from z.ips and reconciles them against CF.
+func (e *CloudflareEnforcer) pushZone(ctx context.Context, zone string, z *zoneState) error {
+	// Snapshot current IP set and cached CF identifiers.
+	z.mu.Lock()
+	ipsCopy := make(map[string]struct{}, len(z.ips))
+	for ip := range z.ips {
+		ipsCopy[ip] = struct{}{}
 	}
-	for _, r := range rules {
-		if !strings.HasPrefix(r.Notes, cfNotePrefix) {
-			continue
-		}
-		if err := e.deleteRule(ctx, zone, r.ID); err != nil {
+	needsDiscover := !z.discovered
+	rulesetID := z.rulesetID
+	ruleIDsCopy := make(map[string]string, len(z.ruleIDs))
+	for k, v := range z.ruleIDs {
+		ruleIDsCopy[k] = v
+	}
+	z.mu.Unlock()
+
+	// Discover current CF state if we haven't yet (at most once per zone per daemon run).
+	if needsDiscover {
+		rsID, rIDs, err := e.discoverZone(ctx, zone)
+		if err != nil {
 			return err
 		}
+		z.mu.Lock()
+		if !z.discovered {
+			z.discovered = true
+			z.rulesetID = rsID
+			for d, id := range rIDs {
+				z.ruleIDs[d] = id
+			}
+		}
+		rulesetID = z.rulesetID
+		for k, v := range z.ruleIDs {
+			ruleIDsCopy[k] = v
+		}
+		z.mu.Unlock()
 	}
-	return nil
-}
 
-func (e *CloudflareEnforcer) syncZone(ctx context.Context, zone string, want map[string]struct{}) error {
-	current, err := e.listAllRules(ctx, zone)
-	if err != nil {
-		return err
+	exprs := e.buildExpressions(ipsCopy)
+
+	// Empty set: delete all our managed rules.
+	if len(exprs) == 0 {
+		for desc, ruleID := range ruleIDsCopy {
+			slog.InfoContext(ctx, "enforce/cloudflare: deleting rule (empty blocklist)", "zone", zone, "desc", desc)
+			if err := e.deleteRulesetRule(ctx, zone, rulesetID, ruleID); err != nil {
+				return err
+			}
+			z.mu.Lock()
+			delete(z.ruleIDs, desc)
+			z.mu.Unlock()
+		}
+		return nil
 	}
 
-	// Index ezyshield-managed rules by IP value.
-	managed := make(map[string]string) // ip → rule ID
-	for _, r := range current {
-		if strings.HasPrefix(r.Notes, cfNotePrefix) {
-			managed[r.Configuration.Value] = r.ID
+	// Build desired state: description → expression.
+	desired := make(map[string]string, len(exprs))
+	for i, expr := range exprs {
+		desired[ruleDesc(i)] = expr
+	}
+
+	newRuleIDs := make(map[string]string, len(desired))
+
+	// Create or patch each desired rule.
+	for desc, expr := range desired {
+		if ruleID, ok := ruleIDsCopy[desc]; ok {
+			if err := e.patchRule(ctx, zone, rulesetID, ruleID, desc, expr); err != nil {
+				return err
+			}
+			newRuleIDs[desc] = ruleID
+		} else if rulesetID != "" {
+			id, err := e.createRule(ctx, zone, rulesetID, desc, expr)
+			if err != nil {
+				return err
+			}
+			newRuleIDs[desc] = id
+			z.mu.Lock()
+			z.ruleIDs[desc] = id
+			z.mu.Unlock()
+		} else {
+			// No ruleset at all: create the ruleset with the first rule inline.
+			rsID, rID, err := e.createRulesetWithRule(ctx, zone, desc, expr)
+			if err != nil {
+				return err
+			}
+			rulesetID = rsID
+			newRuleIDs[desc] = rID
+			z.mu.Lock()
+			z.rulesetID = rsID
+			z.ruleIDs[desc] = rID
+			z.mu.Unlock()
 		}
 	}
 
-	for ip := range want {
-		if _, exists := managed[ip]; !exists {
-			slog.InfoContext(ctx, "enforce/cloudflare Sync: adding", "zone", zone, "ip", ip)
-			if err := e.banZone(ctx, zone, ip); err != nil {
-				return fmt.Errorf("add %s: %w", ip, err)
+	// Delete any rules that are no longer needed (e.g. blocklist shrank below split threshold).
+	for desc, ruleID := range ruleIDsCopy {
+		if _, ok := desired[desc]; !ok {
+			slog.InfoContext(ctx, "enforce/cloudflare: deleting obsolete split rule", "zone", zone, "desc", desc)
+			if err := e.deleteRulesetRule(ctx, zone, rulesetID, ruleID); err != nil {
+				return err
 			}
 		}
 	}
 
-	for ip, ruleID := range managed {
-		if _, ok := want[ip]; !ok {
-			slog.InfoContext(ctx, "enforce/cloudflare Sync: removing stale", "zone", zone, "ip", ip)
-			if err := e.deleteRule(ctx, zone, ruleID); err != nil {
-				return fmt.Errorf("del %s: %w", ip, err)
-			}
-		}
-	}
+	z.mu.Lock()
+	z.ruleIDs = newRuleIDs
+	z.mu.Unlock()
 	return nil
 }
 
-// ── API helpers ─────────────────────────────────────────────────────────────
+// ── CF API discovery ──────────────────────────────────────────────────────────
 
-// listRulesForIP fetches rules filtered by configuration value (IP).
-func (e *CloudflareEnforcer) listRulesForIP(ctx context.Context, zone, ip string) ([]cfRule, error) {
-	url := fmt.Sprintf("%s/zones/%s/firewall/access_rules/rules?configuration.target=%s&configuration.value=%s",
-		e.baseURL, zone, cfTarget(ip), ip)
-	return e.fetchPage(ctx, url)
-}
+// discoverZone returns the zone's custom-firewall ruleset ID and the IDs of
+// any ezyshield-managed rules within it. Returns ("", {}, nil) when CF has no
+// custom firewall ruleset yet.
+func (e *CloudflareEnforcer) discoverZone(ctx context.Context, zone string) (rulesetID string, ruleIDs map[string]string, err error) {
+	ruleIDs = make(map[string]string)
 
-// listAllRules fetches all access rules for the zone with pagination.
-func (e *CloudflareEnforcer) listAllRules(ctx context.Context, zone string) ([]cfRule, error) {
-	var all []cfRule
-	page := 1
-	for {
-		url := fmt.Sprintf("%s/zones/%s/firewall/access_rules/rules?per_page=1000&page=%d",
-			e.baseURL, zone, page)
-		rules, info, err := e.fetchPageWithInfo(ctx, url)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, rules...)
-		if len(rules) == 0 || len(all) >= info.TotalCount {
-			break
-		}
-		page++
-	}
-	return all, nil
-}
-
-func (e *CloudflareEnforcer) fetchPage(ctx context.Context, url string) ([]cfRule, error) {
-	rules, _, err := e.fetchPageWithInfo(ctx, url)
-	return rules, err
-}
-
-func (e *CloudflareEnforcer) fetchPageWithInfo(ctx context.Context, url string) ([]cfRule, cfResultInfo, error) {
+	// Step 1: find phase=http_request_firewall_custom ruleset.
 	if err := e.limiter.wait(ctx); err != nil {
-		return nil, cfResultInfo{}, err
+		return "", nil, err
 	}
+	url := fmt.Sprintf("%s/zones/%s/rulesets", e.baseURL, zone)
 	resp, err := e.doRequest(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, cfResultInfo{}, err
+		return "", nil, err
 	}
 	defer resp.Body.Close() //nolint:errcheck
-	var out cfListResp
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, cfResultInfo{}, fmt.Errorf("decode list response: %w", err)
+	var ls cfListRulesetsResp
+	if err := json.NewDecoder(resp.Body).Decode(&ls); err != nil {
+		return "", nil, fmt.Errorf("decode list rulesets: %w", err)
 	}
-	if !out.Success {
-		return nil, cfResultInfo{}, fmt.Errorf("cloudflare API error: %s", cfErrMsg(out.Errors))
+	if !ls.Success {
+		return "", nil, fmt.Errorf("cloudflare list rulesets: %s", cfErrMsg(ls.Errors))
 	}
-	return out.Result, out.ResultInfo, nil
+	for _, rs := range ls.Result {
+		if rs.Phase == cfRulePhase {
+			rulesetID = rs.ID
+			break
+		}
+	}
+	if rulesetID == "" {
+		return "", ruleIDs, nil
+	}
+
+	// Step 2: scan the ruleset for our managed rules.
+	if err := e.limiter.wait(ctx); err != nil {
+		return "", nil, err
+	}
+	url2 := fmt.Sprintf("%s/zones/%s/rulesets/%s", e.baseURL, zone, rulesetID)
+	resp2, err := e.doRequest(ctx, http.MethodGet, url2, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp2.Body.Close() //nolint:errcheck
+	var gr cfGetRulesetResp
+	if err := json.NewDecoder(resp2.Body).Decode(&gr); err != nil {
+		return "", nil, fmt.Errorf("decode ruleset: %w", err)
+	}
+	if !gr.Success {
+		return "", nil, fmt.Errorf("cloudflare get ruleset: %s", cfErrMsg(gr.Errors))
+	}
+	for _, rule := range gr.Result.Rules {
+		if isEzyshieldDesc(rule.Description) {
+			ruleIDs[rule.Description] = rule.ID
+		}
+	}
+	return rulesetID, ruleIDs, nil
 }
 
-func (e *CloudflareEnforcer) deleteRule(ctx context.Context, zone, ruleID string) error {
+// ── CF API mutators ───────────────────────────────────────────────────────────
+
+func (e *CloudflareEnforcer) createRulesetWithRule(ctx context.Context, zone, desc, expr string) (rulesetID, ruleID string, err error) {
+	body, err := json.Marshal(cfCreateRulesetReq{
+		Name:  "Custom rules",
+		Kind:  "zone",
+		Phase: cfRulePhase,
+		Rules: []cfRuleReq{{Action: e.action, Expression: expr, Description: desc}},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("marshal create ruleset: %w", err)
+	}
+	if err := e.limiter.wait(ctx); err != nil {
+		return "", "", err
+	}
+	url := fmt.Sprintf("%s/zones/%s/rulesets", e.baseURL, zone)
+	resp, err := e.doRequest(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	var out cfCreateRulesetResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", "", fmt.Errorf("decode create ruleset: %w", err)
+	}
+	if !out.Success {
+		return "", "", fmt.Errorf("cloudflare create ruleset: %s", cfErrMsg(out.Errors))
+	}
+	if len(out.Result.Rules) == 0 {
+		return "", "", fmt.Errorf("cloudflare create ruleset: no rule in response")
+	}
+	slog.InfoContext(ctx, "enforce/cloudflare: created ruleset+rule",
+		"zone", zone, "ruleset_id", out.Result.ID, "rule_id", out.Result.Rules[0].ID, "desc", desc)
+	return out.Result.ID, out.Result.Rules[0].ID, nil
+}
+
+func (e *CloudflareEnforcer) createRule(ctx context.Context, zone, rulesetID, desc, expr string) (string, error) {
+	body, err := json.Marshal(cfRuleReq{Action: e.action, Expression: expr, Description: desc})
+	if err != nil {
+		return "", fmt.Errorf("marshal create rule: %w", err)
+	}
+	if err := e.limiter.wait(ctx); err != nil {
+		return "", err
+	}
+	url := fmt.Sprintf("%s/zones/%s/rulesets/%s/rules", e.baseURL, zone, rulesetID)
+	resp, err := e.doRequest(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	var out cfRuleWriteResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("decode create rule: %w", err)
+	}
+	if !out.Success {
+		return "", fmt.Errorf("cloudflare create rule: %s", cfErrMsg(out.Errors))
+	}
+	if out.Result == nil {
+		return "", fmt.Errorf("cloudflare create rule: empty response")
+	}
+	slog.InfoContext(ctx, "enforce/cloudflare: created rule", "zone", zone, "desc", desc, "rule_id", out.Result.ID)
+	return out.Result.ID, nil
+}
+
+func (e *CloudflareEnforcer) patchRule(ctx context.Context, zone, rulesetID, ruleID, desc, expr string) error {
+	body, err := json.Marshal(cfRuleReq{Action: e.action, Expression: expr, Description: desc})
+	if err != nil {
+		return fmt.Errorf("marshal patch rule: %w", err)
+	}
 	if err := e.limiter.wait(ctx); err != nil {
 		return err
 	}
-	url := fmt.Sprintf("%s/zones/%s/firewall/access_rules/rules/%s", e.baseURL, zone, ruleID)
+	url := fmt.Sprintf("%s/zones/%s/rulesets/%s/rules/%s", e.baseURL, zone, rulesetID, ruleID)
+	resp, err := e.doRequest(ctx, http.MethodPatch, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+	var out cfRuleWriteResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return fmt.Errorf("decode patch rule: %w", err)
+	}
+	if !out.Success {
+		return fmt.Errorf("cloudflare patch rule: %s", cfErrMsg(out.Errors))
+	}
+	slog.InfoContext(ctx, "enforce/cloudflare: patched rule", "zone", zone, "desc", desc, "rule_id", ruleID)
+	return nil
+}
+
+func (e *CloudflareEnforcer) deleteRulesetRule(ctx context.Context, zone, rulesetID, ruleID string) error {
+	if err := e.limiter.wait(ctx); err != nil {
+		return err
+	}
+	url := fmt.Sprintf("%s/zones/%s/rulesets/%s/rules/%s", e.baseURL, zone, rulesetID, ruleID)
 	resp, err := e.doRequest(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close() //nolint:errcheck
-	var out cfWriteResp
+	var out cfRuleWriteResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return fmt.Errorf("decode delete response: %w", err)
+		return fmt.Errorf("decode delete rule: %w", err)
 	}
 	if !out.Success {
-		return fmt.Errorf("cloudflare delete error: %s", cfErrMsg(out.Errors))
+		return fmt.Errorf("cloudflare delete rule: %s", cfErrMsg(out.Errors))
 	}
 	slog.InfoContext(ctx, "enforce/cloudflare: deleted rule", "zone", zone, "rule_id", ruleID)
 	return nil
 }
 
-// doRequest sets auth headers and performs the HTTP call.
-// The token never appears in error messages (only method and URL are included).
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+// buildExpressions converts the IP set into one or more Cloudflare filter
+// expressions of the form (ip.src in {a b c …}), splitting at e.exprMax bytes.
+func (e *CloudflareEnforcer) buildExpressions(ips map[string]struct{}) []string {
+	if len(ips) == 0 {
+		return nil
+	}
+	sorted := make([]string, 0, len(ips))
+	for ip := range ips {
+		sorted = append(sorted, ip)
+	}
+	sort.Strings(sorted)
+
+	const prefix = "(ip.src in {"
+	const suffix = "})"
+	limit := e.exprMax
+	if limit == 0 {
+		limit = cfExprMax
+	}
+
+	var exprs []string
+	var cur strings.Builder
+	cur.WriteString(prefix)
+	empty := true
+
+	for _, ip := range sorted {
+		addLen := len(ip)
+		if !empty {
+			addLen++ // space separator
+		}
+		// Would exceed limit when we close the expression?
+		if !empty && cur.Len()+addLen+len(suffix) > limit {
+			cur.WriteString(suffix)
+			exprs = append(exprs, cur.String())
+			cur.Reset()
+			cur.WriteString(prefix)
+			cur.WriteString(ip)
+			// empty stays false; first entry in new chunk
+		} else {
+			if !empty {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(ip)
+			empty = false
+		}
+	}
+	if !empty {
+		cur.WriteString(suffix)
+		exprs = append(exprs, cur.String())
+	}
+	return exprs
+}
+
+func (e *CloudflareEnforcer) getOrCreateZone(zone string) *zoneState {
+	e.zmu.Lock()
+	defer e.zmu.Unlock()
+	if z, ok := e.zones[zone]; ok {
+		return z
+	}
+	z := newZoneState()
+	e.zones[zone] = z
+	return z
+}
+
+// doRequest sets auth headers and executes the HTTP request.
+// The token never appears in returned errors.
 func (e *CloudflareEnforcer) doRequest(ctx context.Context, method, url string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
@@ -352,12 +610,33 @@ func (e *CloudflareEnforcer) isAllowlisted(t sdk.Target) bool {
 	return false
 }
 
-// cfTarget returns "ip" for a bare address or "ip_range" for a CIDR prefix.
-func cfTarget(ip string) string {
-	if strings.Contains(ip, "/") {
-		return "ip_range"
+// ruleDesc returns the CF rule description for the i-th (0-based) chunk.
+// Chunk 0 → "ezyshield-blocklist"; chunk 1 → "ezyshield-blocklist-2"; etc.
+func ruleDesc(i int) string {
+	if i == 0 {
+		return cfDescBase
 	}
-	return "ip"
+	return fmt.Sprintf("%s-%d", cfDescBase, i+1)
+}
+
+// isEzyshieldDesc returns true when desc is one of our managed rule descriptions.
+func isEzyshieldDesc(desc string) bool {
+	if desc == cfDescBase {
+		return true
+	}
+	if !strings.HasPrefix(desc, cfDescBase+"-") {
+		return false
+	}
+	suffix := desc[len(cfDescBase)+1:]
+	if len(suffix) == 0 {
+		return false
+	}
+	for _, c := range suffix {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func cfErrMsg(errs []cfAPIError) string {
@@ -371,47 +650,64 @@ func cfErrMsg(errs []cfAPIError) string {
 	return strings.Join(parts, "; ")
 }
 
-// ── Cloudflare API wire types ───────────────────────────────────────────────
-
-type cfConfiguration struct {
-	Target string `json:"target"`
-	Value  string `json:"value"`
-}
-
-type cfRule struct {
-	ID            string          `json:"id"`
-	Mode          string          `json:"mode"`
-	Configuration cfConfiguration `json:"configuration"`
-	Notes         string          `json:"notes"`
-}
+// ── Cloudflare Rulesets API wire types ───────────────────────────────────────
 
 type cfAPIError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-type cfResultInfo struct {
-	Page       int `json:"page"`
-	PerPage    int `json:"per_page"`
-	Count      int `json:"count"`
-	TotalCount int `json:"total_count"`
+type cfRulesetInfo struct {
+	ID    string `json:"id"`
+	Phase string `json:"phase"`
 }
 
-type cfListResp struct {
-	Success    bool         `json:"success"`
-	Errors     []cfAPIError `json:"errors"`
-	Result     []cfRule     `json:"result"`
-	ResultInfo cfResultInfo `json:"result_info"`
+type cfListRulesetsResp struct {
+	Success bool            `json:"success"`
+	Errors  []cfAPIError    `json:"errors"`
+	Result  []cfRulesetInfo `json:"result"`
 }
 
-type cfWriteResp struct {
+type cfWAFRule struct {
+	ID          string `json:"id"`
+	Action      string `json:"action"`
+	Expression  string `json:"expression"`
+	Description string `json:"description"`
+}
+
+type cfRulesetDetail struct {
+	ID    string      `json:"id"`
+	Phase string      `json:"phase"`
+	Rules []cfWAFRule `json:"rules"`
+}
+
+type cfGetRulesetResp struct {
+	Success bool            `json:"success"`
+	Errors  []cfAPIError    `json:"errors"`
+	Result  cfRulesetDetail `json:"result"`
+}
+
+type cfRuleReq struct {
+	Action      string `json:"action"`
+	Expression  string `json:"expression"`
+	Description string `json:"description"`
+}
+
+type cfCreateRulesetReq struct {
+	Name  string      `json:"name"`
+	Kind  string      `json:"kind"`
+	Phase string      `json:"phase"`
+	Rules []cfRuleReq `json:"rules"`
+}
+
+type cfCreateRulesetResp struct {
+	Success bool            `json:"success"`
+	Errors  []cfAPIError    `json:"errors"`
+	Result  cfRulesetDetail `json:"result"`
+}
+
+type cfRuleWriteResp struct {
 	Success bool         `json:"success"`
 	Errors  []cfAPIError `json:"errors"`
-	Result  *cfRule      `json:"result"`
-}
-
-type cfCreateRuleReq struct {
-	Mode          string          `json:"mode"`
-	Configuration cfConfiguration `json:"configuration"`
-	Notes         string          `json:"notes"`
+	Result  *cfWAFRule   `json:"result"`
 }
