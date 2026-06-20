@@ -14,6 +14,7 @@ import (
 type Config struct {
 	DataDir    string         `yaml:"data_dir"`
 	SocketPath string         `yaml:"socket_path"`
+	RulesPath  string         `yaml:"rules_path"`
 	Log        LogConfig      `yaml:"log"`
 	Collectors []CollectorCfg `yaml:"collectors"`
 	Enforce    *EnforceCfg    `yaml:"enforce"`

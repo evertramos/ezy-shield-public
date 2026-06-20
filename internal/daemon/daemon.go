@@ -129,7 +129,11 @@ func New(dcfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: Store must not be nil")
 	}
 
-	ruleEng, err := rules.New("")
+	rulesPath := ""
+	if dcfg.Cfg != nil {
+		rulesPath = dcfg.Cfg.RulesPath
+	}
+	ruleEng, err := rules.New(rulesPath)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: rule engine: %w", err)
 	}
