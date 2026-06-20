@@ -371,7 +371,7 @@ func buildAIChain(
 	}
 
 	var entries []ai.ChainEntry
-	for _, pcfg := range sorted {
+	for idx, pcfg := range sorted {
 		merged := mergeProviderCfg(cfg, pcfg)
 		var (
 			prov    sdk.AIProvider
@@ -396,7 +396,7 @@ func buildAIChain(
 		}
 		entries = append(entries, ai.ChainEntry{
 			Provider: prov,
-			Budget:   ai.NewBudget(pcfg.Name, daily, store),
+			Budget:   ai.NewBudget(fmt.Sprintf("%s-%d", pcfg.Name, idx), daily, store),
 		})
 	}
 
