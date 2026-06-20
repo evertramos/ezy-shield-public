@@ -145,5 +145,9 @@ func escSlack(s string) string {
 	s = strings.ReplaceAll(s, "&", "&amp;")
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
+	// Replace @ with the visually identical fullwidth form (U+FF20) so that
+	// attacker-controlled log content cannot trigger @here/@channel/@everyone
+	// broadcast mentions inside Slack Block Kit mrkdwn text.
+	s = strings.ReplaceAll(s, "@", "＠")
 	return s
 }

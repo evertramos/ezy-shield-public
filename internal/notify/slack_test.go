@@ -167,8 +167,10 @@ func TestSlack_Send_severityColors(t *testing.T) {
 
 // ── Security: mrkdwn injection ────────────────────────────────────────────────
 
-// TestSlack_MrkdwnInjection feeds hostile log content and verifies & < > are
-// entity-escaped so an attacker cannot inject Slack API commands or links.
+// TestSlack_MrkdwnInjection feeds hostile log content and verifies & < > and
+// @ are escaped so an attacker cannot inject Slack API commands, links, or
+// broadcast mentions (@here / @channel / @everyone) via attacker-controlled
+// fields (title, reason, body).
 func TestSlack_MrkdwnInjection(t *testing.T) {
 	srv, captured := newSlackMock(t)
 	n := newTestSlack(t, srv, "")
@@ -177,11 +179,15 @@ func TestSlack_MrkdwnInjection(t *testing.T) {
 		"<http://evil.example|click me>", // Slack link injection
 		"&amp; encoded entity",           // double-encoding check
 		"<script>alert(1)</script>",      // XSS-style injection
+		"@here notify all online",        // broadcast ping
+		"@channel wake everyone up",      // broadcast ping
+		"@everyone workspace-wide",       // broadcast ping
 	}
 	for _, payload := range hostile {
 		msg := sdk.Notification{
 			Severity: "warn",
 			Title:    payload,
+			Body:     payload,
 			Action:   &sdk.Action{Reason: payload},
 		}
 		if err := n.Send(context.Background(), msg); err != nil {
@@ -189,14 +195,20 @@ func TestSlack_MrkdwnInjection(t *testing.T) {
 		}
 	}
 
-	for _, c := range captured() {
+	for i, c := range captured() {
 		blockText := c.Attachments[0].Blocks[0].Text.Text
 		// Unescaped < and > would allow Slack link/mention injection.
 		if strings.Contains(blockText, "<http://") {
-			t.Errorf("found unescaped Slack link in message:\n%s", blockText)
+			t.Errorf("req %d: found unescaped Slack link in message:\n%s", i, blockText)
 		}
 		if strings.Contains(blockText, "<script>") {
-			t.Errorf("found unescaped <script> in message:\n%s", blockText)
+			t.Errorf("req %d: found unescaped <script> in message:\n%s", i, blockText)
+		}
+		// Unescaped @ triggers broadcast notifications in Slack channels.
+		for _, mention := range []string{"@here", "@channel", "@everyone"} {
+			if strings.Contains(blockText, mention) {
+				t.Errorf("req %d: found unescaped %q mention in message:\n%s", i, mention, blockText)
+			}
 		}
 	}
 }
