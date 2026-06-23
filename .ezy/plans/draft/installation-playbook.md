@@ -370,4 +370,93 @@ Detecta containers, SSH unit, IPs, pergunta configuração, e valida que tudo fu
 
 ---
 
+## 9. Cloudflare edge blocking (opcional)
+
+Bloqueia IPs na borda da Cloudflare antes de chegarem ao servidor. Usa Custom IP Lists (free plan: 1 lista, 10k IPs).
+
+### 9.1 Criar API Token na Cloudflare
+
+1. Acesse https://dash.cloudflare.com/profile/api-tokens
+2. Clique "Create Token"
+3. Use template "Create Additional Tokens" (custom)
+4. Permissões necessárias:
+   - **Account > Account Filter Lists > Edit** — gerenciar a lista de IPs
+   - **Zone > Zone > Read** — (opcional) para o init detectar zones
+5. Scope: selecione a conta (account-level, não zone-level)
+6. Copie o token gerado
+
+### 9.2 Obter Account ID
+
+- Dashboard → qualquer domínio → Overview → coluna direita → "Account ID"
+- Ou: `curl -sH "Authorization: Bearer TOKEN" https://api.cloudflare.com/client/v4/accounts | jq '.result[0].id'`
+
+### 9.3 Configurar no EzyShield
+
+```bash
+# Adicionar token ao env file
+echo 'CF_API_TOKEN=seu_token_aqui' | sudo tee -a /etc/ezyshield/env
+sudo chmod 600 /etc/ezyshield/env
+```
+
+Adicionar ao `config.yaml`:
+
+```yaml
+enforce:
+  cloudflare:
+    mode: lists                    # default (usa Custom IP Lists)
+    api_token: env:CF_API_TOKEN
+    account_id: "abc123..."        # seu Account ID
+    list_name: ezyshield_blocked   # criada automaticamente se não existir
+```
+
+### 9.4 Criar regra WAF em cada zone (uma vez)
+
+No dashboard de cada domínio:
+1. Security → WAF → Custom Rules → Create Rule
+2. Nome: "EzyShield blocklist"
+3. Expression: `(ip.src in $ezyshield_blocked)`
+4. Action: Block
+5. Deploy
+
+Ou via API (o `ezyshield init` pode fazer isso automaticamente no futuro).
+
+### 9.5 Modo alternativo: Rulesets
+
+Se preferir não usar Lists (ex: precisa de mais controle por zone):
+
+```yaml
+enforce:
+  cloudflare:
+    mode: rulesets
+    api_token: env:CF_API_TOKEN
+    zone_ids:
+      - "zone1_id"
+      - "zone2_id"
+    action: block
+```
+
+Limitação: ~200 IPs por zone (tamanho da expressão), 1 API call por zone por ban.
+
+### 9.6 Validar
+
+```bash
+# Após próximo ban:
+ezyshield list --bans
+# Verificar na Cloudflare:
+curl -sH "Authorization: Bearer $CF_API_TOKEN" \
+  "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/rules/lists" | jq '.result[].name'
+```
+
+---
+
+## Futuro: ezyshield init com Cloudflare
+
+O `ezyshield init` deverá perguntar:
+- "Usa Cloudflare? [y/N]"
+- Se sim: pedir API token, detectar account ID, criar lista automaticamente
+- Oferecer criar a WAF rule em cada zone via API
+- Recomendar `mode: lists` (free plan) automaticamente
+
+---
+
 *Playbook baseado em deploys reais em 2026-06-17 (oci1) e 2026-06-19 (ovh1).*
