@@ -81,7 +81,8 @@ queima credibilidade com público técnico.
 - Honestidade técnica acima de conversão. Nunca prometa o que o produto não faz.
 - Específico vence genérico. Concreto vence abstrato. Breve vence prolixo. Ex:
   - ❌ "O EzyShield é uma solução robusta e poderosa de segurança."
-  - ✅ "O EzyShield bane um IP malicioso em <2s após o 3º strike, local (nftables)
-    e no edge (Cloudflare/Bunny/AWS) — sem você escrever regra nenhuma."
+  - ✅ "O EzyShield bane um IP malicioso já no primeiro strike e escala sozinho
+    (5min → 1h → 24h → 7d → permanente), local via nftables e no edge
+    (Cloudflare/Bunny/AWS) — sem você escrever regra nenhuma."
 - Voz consistente: confiante, técnica, sem condescendência e sem buzzwords.
 - Toda recomendação vem com o "porquê" e, quando possível, a versão pronta para uso.
