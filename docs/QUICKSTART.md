@@ -299,27 +299,34 @@ sudo ezyshield test-notify telegram --json
 
 ---
 
-## 9. Próximos passos
+## 9. Rodar o daemon
 
-### 🚧 Em breve (issue #11)
-
-O daemon de monitoramento contínuo (`watch`) e o modo de teste (`dry-run`) estão em desenvolvimento:
+O `watch` roda o pipeline completo (collectors → detecção → decisão → enforcement
+→ notificação). Enquanto `armed: false` no `policy.yaml`, ele opera em **dry-run**:
+processa tudo e registra o que *seria* bloqueado, sem tocar no firewall.
 
 ```bash
-# Preview do que será bloqueado (sem ação real)
-ezyshield dry-run --since 1h
-
-# Monitoramento contínuo como daemon
-ezyshield watch
+# Foreground (dry-run enquanto armed: false)
+sudo ezyshield watch
 ```
 
-Uma unit systemd será incluída para gerenciar o serviço:
+> Não existe um comando `dry-run` separado: o dry-run é o modo padrão, controlado
+> por `armed` no `policy.yaml`. Valide o comportamento com `armed: false` antes de
+> mudar para `armed: true`.
+
+### Como serviço (systemd)
+
+Units prontas acompanham o repositório em [`configs/systemd/`](../configs/systemd/):
+`ezyshield.service` (daemon) e `ezyshield-enforcer.service` (helper privilegiado
+com `CAP_NET_ADMIN`). Instale e ative:
 
 ```bash
+sudo cp configs/systemd/ezyshield-enforcer.service /etc/systemd/system/
+sudo cp configs/systemd/ezyshield.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ezyshield-enforcer
 sudo systemctl enable --now ezyshield
 ```
-
-Acompanhe o progresso em: [issue #11](https://github.com/evertramos/ezy-shield/issues/11)
 
 ### Checklist antes de ativar
 
