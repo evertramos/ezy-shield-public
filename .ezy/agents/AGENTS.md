@@ -4,7 +4,7 @@ Instructions for AI coding agents (Claude Code, GitHub Copilot, Kiro) and human 
 
 ## Project Context
 
-EzyShield is a CLI-first Linux security tool: detects malicious IPs from logs, escalates bans by strikes (5min → 1h → 24h → 7d → permanent), enforces locally (nftables) and at the edge (Cloudflare/Bunny/AWS), uses AI providers for ambiguous cases with a rule-engine fallback. Read `PLAN.md` (what/why) and `ARCHITECTURE.md` (how) before writing code. Interfaces in ARCHITECTURE.md §3–4 are contracts — do not change them without an ADR in `docs/adr/`.
+EzyShield is a CLI-first Linux security tool: detects malicious IPs from logs, escalates bans by strikes (5min → 1h → 24h → 7d → permanent), enforces locally (nftables) and at the edge (Cloudflare/Bunny/AWS), uses AI providers for ambiguous cases with a rule-engine fallback. Read `.ezy/plans/PLAN.md` (what/why) and `.ezy/ARCHITECTURE.md` (how) before writing code. Interfaces in `.ezy/ARCHITECTURE.md` §3–4 are contracts — do not change them without an ADR in `docs/adr/`.
 
 ## Hard Rules
 

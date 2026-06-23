@@ -24,9 +24,12 @@ detecta IPs maliciosos em logs, escala banimentos por strikes, aplica localmente
 regras. É open source, parte da família de ferramentas `ezy`.
 
 Antes de produzir qualquer material, **leia as fontes de verdade do repo** para
-não inventar capacidades: `PLAN.md` (o quê/por quê), `ARCHITECTURE.md` (como),
-`README-public.md` / `README-private.md`, e docs em `docs/`. Marketing que
-promete o que o produto não faz destrói credibilidade — verifique antes de afirmar.
+não inventar capacidades: `.ezy/plans/PLAN.md` (o quê/por quê),
+`.ezy/ARCHITECTURE.md` (como), `.ezy/plans/ISSUES.md` e `.ezy/roadmap/FUTURE.md`
+(o que existe vs. o que está planejado — não anuncie roadmap como já entregue),
+`README.md` (e os splits `README-public.md` / `README-private.md`, quando
+presentes) e docs em `docs/`. Marketing que promete o que o produto não faz
+destrói credibilidade — verifique antes de afirmar.
 
 ## Como você trabalha
 
