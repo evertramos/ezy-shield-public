@@ -420,7 +420,31 @@ No dashboard de cada domínio:
 
 Ou via API (o `ezyshield init` pode fazer isso automaticamente no futuro).
 
-### 9.5 Modo alternativo: Rulesets
+### 9.5 Multi-account (hosting/agência)
+
+Se o servidor hospeda domínios em contas Cloudflare diferentes, será possível configurar múltiplas contas (issue #90):
+
+```yaml
+enforce:
+  cloudflare:
+    - name: client_a
+      mode: lists
+      api_token: env:CF_TOKEN_CLIENT_A
+      account_id: "aaa..."
+      list_name: ezyshield_blocked
+
+    - name: client_b
+      mode: lists
+      api_token: env:CF_TOKEN_CLIENT_B
+      account_id: "bbb..."
+      list_name: ezyshield_blocked
+```
+
+Cada conta recebe o ban em paralelo. Erro em uma não bloqueia as outras.
+
+> ⚠️ **Não implementado ainda** — tracked em #90.
+
+### 9.6 Modo alternativo: Rulesets
 
 Se preferir não usar Lists (ex: precisa de mais controle por zone):
 
@@ -437,7 +461,7 @@ enforce:
 
 Limitação: ~200 IPs por zone (tamanho da expressão), 1 API call por zone por ban.
 
-### 9.6 Validar
+### 9.7 Validar
 
 ```bash
 # Após próximo ban:
