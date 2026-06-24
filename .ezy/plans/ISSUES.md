@@ -1,6 +1,6 @@
 # Initial GitHub Issues (Phase 0 + Phase 1)
 
-Each issue below maps 1:1 to `scripts/create-issues.sh`, which creates them via the `gh` CLI. Work them roughly in order — each one is sized for a single AI-agent session and a reviewable PR.
+Each issue below maps 1:1 to `.ezy/scripts/create-issues.sh`, which creates them via the `gh` CLI. Work them roughly in order — each one is sized for a single AI-agent session and a reviewable PR.
 
 ---
 

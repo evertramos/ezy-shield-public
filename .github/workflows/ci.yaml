@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Required docs present
         run: |
-          for f in .ezy/plans/PLAN.md .ezy/ARCHITECTURE.md .ezy/agents/AGENTS.md SECURITY.md LICENSE docs/SECURITY-REVIEW.md; do
+          for f in SECURITY.md LICENSE docs/SECURITY-REVIEW.md; do
             [ -f "$f" ] || { echo "missing $f"; exit 1; }
           done
       - name: Shell scripts pass shellcheck

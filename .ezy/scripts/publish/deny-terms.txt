@@ -1,0 +1,33 @@
+# .ezy/scripts/publish/deny-terms.txt
+#
+# Forbidden terms — the LEARNED denylist for public publication.
+# The repo-sanitizer agent grows this file over time; the sync script treats a
+# match in any file destined for the public repo as a FAIL (publication aborts).
+#
+# Format: one extended-regex (ERE) per line. Matched case-INSENSITIVELY
+# (grep -iE) against every text file in the filtered public tree.
+# Lines starting with '#' and blank lines are ignored.
+#
+# Rules for editing (agent + humans):
+#   - Only add terms that are internal-only. A term here BLOCKS publishing, so a
+#     false positive is a hard stop — prefer specific patterns over broad ones.
+#   - Every entry gets a trailing '# why:' comment on the line above or inline.
+#   - If a term is legitimately public in SOME files (e.g. author name in
+#     LICENSE), do NOT add it here — handle it in the agent's semantic pass.
+
+# --- Internal AI / agent pipeline (must never surface publicly) ---
+kiro                         # why: Kiro CLI is the private 5-agent build pipeline
+ezyba                        # why: internal org/brand, not part of public story
+[^a-z]copilot                # why: internal AI-pipeline reference, not a product feature
+ai-workflow                  # why: .ezy/agents/AI-WORKFLOW.md is private
+(manager|executor|reviewer|fixer|validator)\.json   # why: Kiro agent definitions
+
+# --- Private repo / infra identifiers ---
+ezy-shield-private           # why: name of the private GitHub repo
+readme-private               # why: internal README split must not be referenced
+
+# --- Private planning surfaces referenced by path ---
+\.ezy/                       # why: all of .ezy/ (plans, roadmap, status) is private
+docs/adr/.*draft             # why: unpublished design decisions
+
+# --- Add new learned terms below this line (agent appends, with # why:) ---

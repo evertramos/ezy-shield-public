@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates labels and the initial issues on GitHub from ISSUES.md.
-# Usage: ./scripts/create-issues.sh [owner/repo]
+# Usage: ./.ezy/scripts/create-issues.sh [owner/repo]
 # Requirements: gh CLI installed and authenticated (gh auth login). Run from repo root.
 set -euo pipefail
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # run-pipeline.sh — Executa o pipeline de desenvolvimento issue por issue.
-# Uso: ./scripts/run-pipeline.sh [issue_number]
+# Uso: ./.ezy/scripts/run-pipeline.sh [issue_number]
 #   Sem argumento: detecta a próxima issue a criar/implementar.
-#   Com argumento: executa a issue específica (ex: ./scripts/run-pipeline.sh 1)
+#   Com argumento: executa a issue específica (ex: ./.ezy/scripts/run-pipeline.sh 1)
 #
 # Requisitos: gh (autenticado), claude (Claude Code), go, make
 # O script NÃO faz merge — apenas cria issue, implementa e abre PR.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ISSUES_FILE="$REPO_ROOT/.ezy/plans/ISSUES.md"
 
 # Cores

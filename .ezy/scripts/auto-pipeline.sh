@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # auto-pipeline.sh — Ciclo completo: cria issue → implementa → revisa → merge → próxima
-# Uso: ./scripts/auto-pipeline.sh [--until N] [--dry-run]
+# Uso: ./.ezy/scripts/auto-pipeline.sh [--until N] [--dry-run]
 #   --until N    Para após a issue N (default: 10)
 #   --dry-run    Mostra o que faria sem executar
 #
@@ -8,8 +8,8 @@
 # Requisitos: gh (autenticado), claude (Claude Code), go, make
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PIPELINE="$REPO_ROOT/scripts/run-pipeline.sh"
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PIPELINE="$REPO_ROOT/.ezy/scripts/run-pipeline.sh"
 MAX_ISSUE=10
 DRY_RUN=false
 
