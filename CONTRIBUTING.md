@@ -1,6 +1,6 @@
 # Contributing
 
-1. Read .ezy/agents/AGENTS.md — its rules apply to humans and AI agents alike.
+1. Read AGENTS.md — its rules apply to humans and AI agents alike.
 2. Pick an issue (or open one to discuss first). One issue = one branch = one PR.
 3. PRs must include tests + doc updates and pass CI (lint, test -race, CodeQL).
 4. New parsers/rules require fixtures in fixtures/ (anonymize real logs first!).

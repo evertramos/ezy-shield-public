@@ -1,1 +1,0 @@
-.ezy/agents/AGENTS.md
