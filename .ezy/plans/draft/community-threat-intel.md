@@ -478,4 +478,122 @@ Notifica maintainers (pode vetar)
 
 ---
 
+## Integração MISP (Malware Information Sharing Platform)
+
+O Hub EzyShield e o MISP servem propósitos diferentes e são complementares:
+
+- **Hub** = blocklist operacional (IP → ban em segundos), EzyShield-to-EzyShield
+- **MISP** = threat intel estruturada (IOCs, correlações, TTPs), ecossistema amplo
+
+O EzyShield pode atuar como **consumidor e/ou publicador** de um MISP externo.
+
+### Config
+
+```yaml
+community:
+  hub_url: https://hub.ezyshield.io/api/v1
+
+  misp:
+    enabled: true
+    url: https://misp.empresa.local
+    api_key: env:MISP_API_KEY
+
+    consume:
+      enabled: true
+      tags: ["ezyshield", "blocklist", "network-attack"]
+      min_threat_level: 2           # 1=high, 2=medium, 3=low
+      types: ["ip-src", "ip-dst"]   # só IPs
+      update_interval: 1h
+
+    publish:
+      enabled: false                # opt-in explícito
+      event_category: "Network activity"
+      threat_level: 2
+      tags: ["ezyshield", "automated"]
+      min_score: 80                 # só publica verdicts com score alto
+      min_reporters: 3              # só IPs validados por múltiplas instâncias
+```
+
+### Fluxo
+
+```
+MISP ──(consume)──▶ EzyShield (IPs com tag "blocklist" viram bans locais)
+EzyShield ──(publish)──▶ MISP (verdicts de alta confiança como eventos)
+```
+
+### Casos de uso
+
+1. **Empresa com MISP interno** — EzyShield consome blocklist do SOC e publica ataques detectados de volta
+2. **Comunidade/CERT** — instâncias EzyShield alimentam um MISP compartilhado
+3. **Híbrido** — Hub para velocidade (real-time), MISP para contexto e correlação
+
+### Phase
+
+- MISP consume: Phase 4 (junto com Hub MVP)
+- MISP publish: Phase 5 (requer validação de qualidade dos dados)
+
+---
+
+## MISP Comunitário Hospedado (misp.ezyshield.io)
+
+Além de integrar com MISPs externos, o EzyShield mantém **sua própria instância MISP pública** — um MISP comunitário hospedado para os usuários que não têm SOC nem infraestrutura de threat intel.
+
+### Por quê
+
+- Sysadmin com 2-3 VPS nunca vai instalar um MISP (complexo, pesado, precisa manter)
+- Mas pode se beneficiar da mesma inteligência que SOCs de empresas grandes usam
+- MISP é AGPL (mesma licença do EzyShield) — pode hospedar sem restrição
+- Interop nativa com outros MISPs: CERTs, universidades, comunidades de segurança
+
+### Relação Hub vs MISP hosted
+
+```
+Hub (rápido, operacional)          MISP hosted (rico, interoperável)
+─────────────────────────          ──────────────────────────────────
+IP → ban em segundos               IOCs completos (IP, hash, domain, URL)
+Protocolo leve, custom             STIX/TAXII, formato padrão
+Apenas IPs + score + ASN           Correlações, TTPs, campanhas, atribuição
+EzyShield-only                     Interop com todo ecossistema MISP
+Todos os tiers                     Pro+ tier
+```
+
+### Fluxo entre componentes
+
+```
+Instâncias EzyShield
+       │
+       ├──(push verdicts)──▶ Hub ──(alta confiança)──▶ MISP hosted
+       │                                                    │
+       │◀──(pull blocklist)── Hub ◀──(IOCs ip-src)─────────┘
+       │
+       └──(pull eventos)─────────────────────────────── MISP hosted
+```
+
+- Hub alimenta MISP: verdicts com score ≥90 e ≥5 reporters → evento MISP automático
+- MISP alimenta Hub: IOCs tipo ip-src com threat_level ≤2 → entram na blocklist
+- MISPs externos (CERTs) sincronizam com o MISP EzyShield via protocolo padrão
+
+### Acesso por tier
+
+| Tier | Hub | MISP hosted |
+|------|-----|-------------|
+| Free | blocklist 1x/dia | leitura (eventos públicos, IPs) |
+| Pro | blocklist real-time | leitura + escrita + feeds de CERTs parceiros |
+| Enterprise | feeds customizados | instância MISP dedicada syncada com o comunitário |
+
+### Valor para a comunidade
+
+1. **Novos usuários** ganham proteção imediata ao ativar (blocklist + IOCs de quem já usa)
+2. **Contribuidores** enriquecem o ecossistema (cada ban validado melhora para todos)
+3. **CERTs/pesquisadores** podem consumir dados do MISP EzyShield via protocolo padrão
+4. **Empresas** usam como source no seu MISP interno (sync bidirecional)
+
+### Implementação
+
+- **Phase 4**: MISP instance hospedada (read-only para free, alimentada pelo Hub)
+- **Phase 5**: Escrita pelo Pro tier, sync com CERTs externos, auto-geração de eventos
+- **Stack**: MISP Docker + PostgreSQL, hospedado separado do Hub (compliance)
+
+---
+
 *Draft criado em 2026-06-18. Será decomposto em épica + issues quando Phase 2 estiver concluída.*
